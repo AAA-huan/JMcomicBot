@@ -2,7 +2,7 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { getReadingProgress, updateFilePageCount } from '@/api/files'
+import { getChapterSequence, getReadingProgress, updateFilePageCount } from '@/api/files'
 import { getReaderSettings, updateReaderSettings } from '@/api/reader'
 import type { ReadingProgress } from '@/types/api'
 import PdfReader from './PdfReader.vue'
@@ -23,6 +23,7 @@ vi.mock('vue-router', () => ({
 }))
 vi.mock('@/api/files', () => ({
   fileDownloadUrl: () => '/pdf',
+  getChapterSequence: vi.fn(),
   getReadingProgress: vi.fn(),
   updateFilePageCount: vi.fn(),
 }))
@@ -171,6 +172,15 @@ beforeEach(() => {
     page_count: 12,
     percent: 0,
     updated_at: null,
+  })
+  // 默认单章节序列：与真实单章/整本行为一致，上一章/下一章按钮均不可用；
+  // 跨章节导航相关用例可按需覆盖该返回值
+  vi.mocked(getChapterSequence).mockReset()
+  vi.mocked(getChapterSequence).mockResolvedValue({
+    manga_id: '350234',
+    manga_title: '',
+    current_index: 0,
+    chapters: [{ file_id: 42, chapter_index: 1, chapter_title: null }],
   })
   vi.mocked(updateFilePageCount).mockReset()
   vi.mocked(updateFilePageCount).mockResolvedValue(undefined)
