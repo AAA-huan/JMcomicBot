@@ -12,10 +12,12 @@ from src.database.repositories import (
     MangaTagRepository,
 )
 from src.logging.logger_config import logger
+from src.utils.helpers import build_pdf_filename, sanitize_filename
+from src.utils.pdf_merge import merge_chapter_pdfs
 
 from .contracts import MangaBlacklistService, TaskService
 from .operation_context import OperationContext
-from .results import MangaDeleteOutcome, MangaDeleteResult
+from .results import MangaDeleteOutcome, MangaDeleteResult, SendFileResolution
 
 # 元数据修改白名单与长度限制，避免越权字段与超长内容写库
 _VALID_METADATA_FIELDS = {"title", "author", "tags"}
@@ -94,6 +96,73 @@ class MangaService:
         if not candidate.is_file():
             raise MangaFileDownloadError("FILE_MISSING", "文件不存在")
         return candidate, manga_file.display_name or candidate.name
+
+    def resolve_send_files(self, manga_id: str) -> SendFileResolution:
+        """解析 QQ 发送命令的文件来源（DB 驱动，按章节序号排序）
+
+        整本记录（chapter_index=0）直接发送原文件；章节化布局把全部就绪
+        章节 PDF 顺序合并为临时文件 downloads/temp-merge/{规范合并名}.pdf，
+        命名与旧整本 PDF 一致，QQ 用户无感知；临时文件发送完成后由发送
+        队列删除（cleanup_after_send）。
+
+        Raises:
+            MangaFileDownloadError: MANGA_NOT_FOUND 漫画不存在；
+                FILE_MISSING 无就绪文件或章节 PDF 缺失。
+        """
+        manga = self.manga_repository.get(manga_id)
+        if manga is None:
+            raise MangaFileDownloadError("MANGA_NOT_FOUND", f"未找到漫画 {manga_id}")
+        ready_files = sorted(
+            (f for f in manga.files if f.status == "ready" and f.relative_path),
+            key=lambda f: f.chapter_index,
+        )
+        if not ready_files:
+            raise MangaFileDownloadError("FILE_MISSING", "未找到漫画的PDF文件")
+
+        chapter_files = [f for f in ready_files if f.chapter_index > 0]
+        if not chapter_files:
+            # 仅整本记录：直接发送原文件，行为与旧版一致
+            whole_file = self._resolve_pdf_path(ready_files[0].relative_path)
+            if not whole_file.is_file():
+                raise MangaFileDownloadError("FILE_MISSING", "文件不存在")
+            return SendFileResolution(
+                file_paths=(whole_file,),
+                cleanup_after_send=False,
+            )
+
+        # 章节化布局：合并全部就绪章节为发送用临时文件
+        chapter_paths: List[Path] = []
+        for chapter_file in chapter_files:
+            candidate = self._resolve_pdf_path(chapter_file.relative_path)
+            if not candidate.is_file():
+                raise MangaFileDownloadError(
+                    "FILE_MISSING", f"章节PDF不存在: {candidate.name}"
+                )
+            chapter_paths.append(candidate)
+        merged_path = self._merge_chapters_for_send(
+            manga_id, manga.title, chapter_paths
+        )
+        return SendFileResolution(
+            file_paths=(merged_path,),
+            cleanup_after_send=True,
+        )
+
+    def _merge_chapters_for_send(
+        self, manga_id: str, title: str, chapter_paths: List[Path]
+    ) -> Path:
+        """把章节 PDF 顺序合并为 QQ 发送用临时文件并返回其路径
+
+        输出到 downloads/temp-merge/，命名沿用旧整本 PDF 规范
+        （{id}-{标题}({n}章).pdf），可随时重复生成覆盖。
+        """
+        merged_dir = Path(self.download_root) / "temp-merge"
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        merged_path = merged_dir / (
+            build_pdf_filename(manga_id, sanitize_filename(title), len(chapter_paths))
+            + ".pdf"
+        )
+        merge_chapter_pdfs(chapter_paths, merged_path)
+        return merged_path
 
     def _resolve_pdf_path(self, relative_path: str) -> Path:
         """统一校验登记路径；允许缺失文件供删除流程清理遗留记录。"""

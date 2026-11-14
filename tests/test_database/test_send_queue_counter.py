@@ -16,7 +16,7 @@ from src.database.repositories import (
     TaskEventRepository,
 )
 from src.message.manager import MessageManager, SendTask
-from src.service import DownloadQueueService, OperationTaskService
+from src.service import DownloadQueueService, MangaService, OperationTaskService
 
 
 class _PermissionManager:
@@ -97,15 +97,53 @@ def test_resend_queue_count_returns_to_zero(tmp_path, monkeypatch) -> None:
     assert manager.get_send_queue_status()["queue_size"] == 0
 
 
-def test_batch_progress_uses_file_total(tmp_path, monkeypatch) -> None:
+def _build_manga_service(
+    download_path: str,
+    manga_repo: Any,
+    tag_repo: Any,
+    db_manager: Any,
+) -> Any:
+    """构造使用真实仓储的漫画服务，供发送流程解析文件来源"""
+    return MangaService(
+        manga_repository=manga_repo,
+        tag_repository=tag_repo,
+        audit_repository=AuditEventRepository(db_manager),
+        operation_task_service=OperationTaskService(
+            OperationTaskRepository(db_manager),
+            TaskEventRepository(db_manager),
+            AuditEventRepository(db_manager),
+        ),
+        download_root=download_path,
+        download_conflict_checker=lambda _manga_id: False,
+        send_conflict_checker=lambda _manga_id: False,
+    )
+
+
+def test_batch_progress_uses_file_total(
+    tmp_path, db_manager, manga_repo, tag_repo, monkeypatch
+) -> None:
     """多本单文件漫画应按文件总数在第2、4个文件后报告进度"""
     manga_ids = [str(350230 + index) for index in range(5)]
     for manga_id in manga_ids:
-        (tmp_path / f"{manga_id}-漫画(1章).pdf").write_bytes(b"%PDF")
+        pdf_path = tmp_path / f"{manga_id}-漫画(1章).pdf"
+        pdf_path.write_bytes(b"%PDF")
+        manga_repo.upsert(
+            manga_id=manga_id,
+            title=f"漫画{manga_id}",
+            author="作者",
+            chapter_count=1,
+            page_count=1,
+        )
+        manga_repo.add_file(manga_id, str(pdf_path))
 
     messages: List[str] = []
     sleep_calls: List[float] = []
     executor = _build_executor(str(tmp_path), messages)
+    # 注入真实仓储与漫画服务，使发送流程能按 DB 记录解析整本文件
+    executor.manga_repo = manga_repo
+    executor.manga_service = _build_manga_service(
+        str(tmp_path), manga_repo, tag_repo, db_manager
+    )
     monkeypatch.setattr(
         "src.command.executor.time.sleep", lambda seconds: sleep_calls.append(seconds)
     )
@@ -119,22 +157,36 @@ def test_batch_progress_uses_file_total(tmp_path, monkeypatch) -> None:
     assert sleep_calls == [1.0, 1.0]
 
 
-def test_no_progress_pause_after_final_file(tmp_path, monkeypatch) -> None:
+def test_no_progress_pause_after_final_file(
+    tmp_path, db_manager, manga_repo, tag_repo, monkeypatch
+) -> None:
     """最后一个文件恰好达到批次大小时不应再报告进度或休眠"""
-    manga_id = "350240"
-    for index in range(10):
-        filename = f"{manga_id}-第{index + 1}章.pdf"
-        (tmp_path / filename).write_bytes(b"%PDF")
+    manga_ids = [str(350240 + index) for index in range(10)]
+    for manga_id in manga_ids:
+        pdf_path = tmp_path / f"{manga_id}-漫画(1章).pdf"
+        pdf_path.write_bytes(b"%PDF")
+        manga_repo.upsert(
+            manga_id=manga_id,
+            title=f"漫画{manga_id}",
+            author="作者",
+            chapter_count=1,
+            page_count=1,
+        )
+        manga_repo.add_file(manga_id, str(pdf_path))
 
     messages: List[str] = []
     sleep_calls: List[float] = []
     executor = _build_executor(str(tmp_path), messages)
+    executor.manga_repo = manga_repo
+    executor.manga_service = _build_manga_service(
+        str(tmp_path), manga_repo, tag_repo, db_manager
+    )
     executor.update_batch_settings(batch_size=10)
     monkeypatch.setattr(
         "src.command.executor.time.sleep", lambda seconds: sleep_calls.append(seconds)
     )
 
-    executor._send_manga_files("10001", [manga_id], None, True)
+    executor._send_manga_files("10001", manga_ids, None, True)
 
     assert not any("发送进度" in message for message in messages)
     assert sleep_calls == []
@@ -391,3 +443,43 @@ def test_send_operation_task_skipped_without_service(tmp_path, monkeypatch) -> N
     manager._enqueue_file_task(task)
 
     assert task.operation_task_id is None
+
+
+def test_cleanup_after_send_removes_file_only_on_success(tmp_path, monkeypatch) -> None:
+    """临时合并文件发送成功后删除；失败时保留供断线重发机制使用"""
+    monkeypatch.setattr(MessageManager, "_start_file_queue_worker", lambda self: None)
+    manager = MessageManager(config={})
+    merged_path = tmp_path / "350234-漫画(2章).pdf"
+    merged_path.write_bytes(b"%PDF")
+
+    monkeypatch.setattr(manager, "_send_file_with_retry", lambda _task: None)
+    task = SendTask(
+        user_id="10001",
+        file_path=str(merged_path),
+        group_id=None,
+        private=True,
+        cleanup_after_send=True,
+    )
+    manager._process_send_task(task)
+
+    assert task.status == "done"
+    assert not merged_path.exists()
+
+    # 发送失败时临时文件保留，等待用户「重发重发」确认
+    merged_path.write_bytes(b"%PDF")
+
+    def fail_send(_task) -> None:
+        raise RuntimeError("WebSocket连接未建立")
+
+    monkeypatch.setattr(manager, "_send_file_with_retry", fail_send)
+    failed_task = SendTask(
+        user_id="10001",
+        file_path=str(merged_path),
+        group_id=None,
+        private=True,
+        cleanup_after_send=True,
+    )
+    manager._process_send_task(failed_task)
+
+    assert failed_task.status == "failed"
+    assert merged_path.exists()

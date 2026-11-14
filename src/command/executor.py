@@ -234,6 +234,40 @@ class CommandExecutor:
             return pdf_count
         return manga.chapter_count
 
+    def _has_sendable_file(self, manga_id: str) -> bool:
+        """判断漫画是否已有可发送的就绪文件（快速预检，不做章节合并）"""
+        if self.manga_repo is None:
+            return False
+        return self.manga_repo.is_downloaded(manga_id)
+
+    def _get_manga_pdf_paths(self, manga_id: str) -> List[str]:
+        """获取漫画当前就绪的 PDF 文件路径列表（按章节序号升序）
+
+        优先按数据库文件记录解析（兼容章节化子目录布局）；数据库无记录
+        或记录文件全部缺失时，回退到顶层目录按文件名前缀匹配。
+        """
+        download_path = str(self.config["MANGA_DOWNLOAD_PATH"])
+        if self.manga_repo is not None:
+            paths: List[str] = []
+            manga = self.manga_repo.get(manga_id)
+            if manga is not None:
+                for manga_file in sorted(manga.files, key=lambda f: f.chapter_index):
+                    if manga_file.status != "ready" or not manga_file.relative_path:
+                        continue
+                    try:
+                        paths.append(
+                            str(
+                                self.manga_repo.resolve_file_path(
+                                    manga_file.id, download_path
+                                )
+                            )
+                        )
+                    except (FileNotFoundError, ValueError):
+                        continue
+            if paths:
+                return paths
+        return find_manga_pdf(download_path, manga_id) or []
+
     def _send_help(
         self, user_id: str, args: str, group_id: Optional[str], private: bool
     ) -> None:
@@ -391,12 +425,9 @@ class CommandExecutor:
                     manga_blocks.append(f"• {manga_id} — 已在下载队列中")
                     continue
 
-                # 检查漫画是否已经下载
-                pdf_paths = find_manga_pdf(
-                    str(self.config["MANGA_DOWNLOAD_PATH"]), manga_id
-                )
-                if pdf_paths:
-                    chapter_count = self._get_chapter_count(manga_id, len(pdf_paths))
+                # 检查漫画是否已经下载（DB 驱动，兼容整本与章节化布局）
+                if self._has_sendable_file(manga_id):
+                    chapter_count = self._get_chapter_count(manga_id, 1)
                     chapter_info = f"（共 {chapter_count} 个章节）"
                     manga_blocks.append(f"• {manga_id} — ✅ 已下载{chapter_info}")
                     continue
@@ -529,16 +560,14 @@ class CommandExecutor:
             response += f"  ... 还有 {len(manga_ids) - 10} 个\n"
         self.message_sender(user_id, response, group_id, private)
 
-        # 发送进度按 PDF 文件计数，预先统计本批次实际存在的文件总数
+        # 发送进度按漫画文件计数（整本与章节化布局每本发送一个文件）；
+        # 预检只查 DB 就绪状态，不做章节合并，合并延后到实际发送时进行
         total_files = 0
         for manga_id in manga_ids:
             if manga_id in self.download_manager.downloading_mangas:
                 continue
-            pdf_paths = find_manga_pdf(
-                str(self.config["MANGA_DOWNLOAD_PATH"]), manga_id
-            )
-            if pdf_paths:
-                total_files += len(pdf_paths)
+            if self._has_sendable_file(manga_id):
+                total_files += 1
 
         batch_size = self.send_batch_size
         results: List[Tuple[str, bool, str]] = []
@@ -561,24 +590,22 @@ class CommandExecutor:
                     )
                     continue
 
-                pdf_paths = find_manga_pdf(
-                    str(self.config["MANGA_DOWNLOAD_PATH"]), manga_id
-                )
-                if not pdf_paths:
-                    results.append((manga_id, False, "未找到PDF文件"))
-                    continue
-
+                # 文件来源为 DB 解析结果：整本记录发原文件，
+                # 章节化布局合并为单个临时文件发送（发送后自动删除）
+                resolution = self.manga_service.resolve_send_files(manga_id)
                 success_count = 0
-                for pdf_path in pdf_paths:
+                for pdf_path in resolution.file_paths:
                     try:
-                        # QQ「发送」命令触发，来源记为 qq，请求人为发起用户
+                        # QQ「发送」命令触发，来源记为 qq，请求人为发起用户；
+                        # 临时合并文件发送完成后由发送队列删除
                         self.file_sender(
                             user_id,
-                            pdf_path,
+                            str(pdf_path),
                             group_id,
                             private,
                             source="qq",
                             requested_by=user_id,
+                            cleanup_after_send=resolution.cleanup_after_send,
                         )
                         success_count += 1
                         file_count += 1
@@ -589,14 +616,14 @@ class CommandExecutor:
                             batch_interval = self.send_batch_interval
                             time.sleep(batch_interval)
                     except Exception as e:  # pylint: disable=broad-exception-caught
-                        self.logger.error(f"发送章节文件失败: {pdf_path}, {e}")
+                        self.logger.error(f"发送漫画文件失败: {pdf_path}, {e}")
 
                 results.append(
                     (
                         manga_id,
                         success_count > 0,
-                        f"发送成功 {success_count}/{len(pdf_paths)} 个PDF文件"
-                        f"（共 {self._get_chapter_count(manga_id, len(pdf_paths))} 个章节）",
+                        f"发送成功 {success_count}/{len(resolution.file_paths)} 个PDF文件"
+                        f"（共 {self._get_chapter_count(manga_id, len(resolution.file_paths))} 个章节）",
                     )
                 )
 
@@ -830,9 +857,7 @@ class CommandExecutor:
                     manga_blocks.append(f"• {manga_id} — ⏳ 正在下载中")
                     continue
 
-                pdf_paths = find_manga_pdf(
-                    str(self.config["MANGA_DOWNLOAD_PATH"]), manga_id
-                )
+                pdf_paths = self._get_manga_pdf_paths(manga_id)
                 if pdf_paths:
                     total_size_mb = sum(get_file_size_mb(p) for p in pdf_paths)
                     chapter_count = self._get_chapter_count(manga_id, len(pdf_paths))
@@ -902,9 +927,8 @@ class CommandExecutor:
 
         # 过滤数据库标签记录对应且真实存在于磁盘的 PDF
         blocks: List[str] = []
-        download_path = str(self.config["MANGA_DOWNLOAD_PATH"])
         for manga_id in sorted(manga_ids):
-            pdf_paths = find_manga_pdf(download_path, manga_id)
+            pdf_paths = self._get_manga_pdf_paths(manga_id)
             pdf_block = []
             if pdf_paths:
                 for pdf_path in pdf_paths:
@@ -956,9 +980,8 @@ class CommandExecutor:
 
         # 过滤数据库中记录对应且真实存在于磁盘的 PDF
         blocks: List[str] = []
-        download_path = str(self.config["MANGA_DOWNLOAD_PATH"])
         for manga in mangas:
-            pdf_paths = find_manga_pdf(download_path, manga.id)
+            pdf_paths = self._get_manga_pdf_paths(manga.id)
             pdf_block = []
             if pdf_paths:
                 for pdf_path in pdf_paths:

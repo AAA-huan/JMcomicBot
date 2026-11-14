@@ -27,7 +27,7 @@ from src.service.results import (
     DownloadRequestItem,
     TaskResult,
 )
-from src.utils.helpers import sanitize_filename
+from src.utils.helpers import build_pdf_filename, sanitize_filename
 from src.utils.pdf_merge import merge_chapter_pdfs, read_pdf_page_count
 
 from .progress import DownloadProgressTracker, WebProgressDownloader
@@ -72,13 +72,6 @@ class DownloadQueueItem:
     context: OperationContext
     operation_task_id: Optional[str]
     notifier: Optional[DownloadNotifier]
-
-
-def build_pdf_filename(manga_id: str, safe_title: str, chapter_count: int) -> str:
-    """构造漫画合并 PDF 文件名（不含后缀），标题使用已清洗的安全标题，规避文件名超长/非法字符问题"""
-    filename = f"{manga_id}-{safe_title}({chapter_count}章)"
-    # 大括号会干扰 jmcomic f-string 规则解析，替换为下划线
-    return filename.replace("{", "_").replace("}", "_")
 
 
 def build_chapter_pdf_plugin_config(
