@@ -26,3 +26,6 @@ download:
 #     - plugin: img2pdf
 #       kwargs:
 #         delete_original_file: true  # 生成章节 PDF 后删除该章原图（默认 true）
+#
+# 并发说明：threading.photo=1 时逐章串行生成章节 PDF；调高 photo 并发时
+# 多个 after_photo 会并行写各自章节的文件，互不冲突，但瞬时 CPU/内存占用更高。
