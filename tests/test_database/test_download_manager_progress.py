@@ -1,7 +1,9 @@
 """下载管理器接入实时进度采集的集成测试。"""
 
+from pathlib import Path
 from unittest.mock import Mock
 
+from pypdf import PdfWriter
 from jmcomic import JmModuleConfig
 
 import jmcomic
@@ -21,7 +23,8 @@ class _FakeAlbum:
     name = "进度测试漫画"
     authors = ["测试作者"]
     tags = ["测试"]
-    episode_list = ["p1", "p2"]
+    # episode_list 元素为 (photo_id, photo_index, photo_title)
+    episode_list = [("p1", "1", "第一章"), ("p2", "2", "第二章")]
 
 
 class _FakeClient:
@@ -45,23 +48,14 @@ class _FakeOption:
         del safe
 
 
-class _FakeManifest:
-    """固定生成 PDF 与图片清单。"""
-
-    image_filepath_list = ["a.jpg", "b.jpg"]
-
-    def __init__(self, pdf_path: str) -> None:
-        self.pdf_path = pdf_path
-
-    def get_export_filepath_list(self, suffix: str) -> list[str]:
-        return [self.pdf_path] if suffix == "pdf" else []
-
-
-class _FakeResult:
-    """下载结果替身。"""
-
-    def __init__(self, pdf_path: str) -> None:
-        self.manifest = _FakeManifest(pdf_path)
+def _write_pdf(path: Path, pages: int) -> None:
+    """生成仅含空白页的最小合法 PDF，供页数读取使用。"""
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=72, height=72)
+    with open(path, "wb") as stream:
+        writer.write(stream)
+    writer.close()
 
 
 def test_download_manager_reports_progress_to_task_and_tracker(
@@ -72,16 +66,20 @@ def test_download_manager_reports_progress_to_task_and_tracker(
     tracker = DownloadProgressTracker(lambda _event_type, data: events.append(data))
     task_service = Mock()
     option = _FakeOption()
-    pdf_path = str(tmp_path / "900001-进度测试漫画(2章).pdf")
 
     monkeypatch.setattr(
         DownloadManager, "_start_download_queue_processor", lambda self: None
     )
     monkeypatch.setattr(jmcomic, "create_option_by_file", lambda _path: option)
 
-    def fake_download_album(manga_id: str, option) -> _FakeResult:
+    def fake_download_album(manga_id: str, option) -> object:
         del option
         assert manga_id == "900001"
+        # 模拟 after_photo 插件产物：每章一个 {photo_id}.pdf
+        chapter_dir = tmp_path / "downloads" / manga_id
+        chapter_dir.mkdir(parents=True, exist_ok=True)
+        _write_pdf(chapter_dir / "p1.pdf", 1)
+        _write_pdf(chapter_dir / "p2.pdf", 2)
         tracker.start("900001", 2)
         tracker.chapter_started("p1", 1)
         tracker.image_done("p1")
@@ -89,7 +87,7 @@ def test_download_manager_reports_progress_to_task_and_tracker(
         tracker.chapter_started("p2", 1)
         tracker.image_done("p2")
         tracker.chapter_finished("p2")
-        return _FakeResult(pdf_path)
+        return object()
 
     monkeypatch.setattr(jmcomic, "download_album", fake_download_album)
     manager = DownloadManager(
@@ -121,6 +119,10 @@ def test_download_manager_reports_progress_to_task_and_tracker(
             (("task-1", "downloading", 100), {}),
         ]
         task_service.succeed.assert_called_once()
+        assert task_service.succeed.call_args.kwargs["metadata"] == {
+            "page_count": 3,
+            "chapter_count": 2,
+        }
         task_service.fail.assert_not_called()
 
         snapshot = tracker.snapshot()
@@ -129,6 +131,12 @@ def test_download_manager_reports_progress_to_task_and_tracker(
         assert snapshot.succeeded is True
         assert snapshot.album_done == 2
         assert [event["phase"] for event in events][-1] == "finished"
+
+        # 章节产物应被重命名为规范名 {manga_id}-c{n}.pdf
+        chapter_dir = tmp_path / "downloads" / "900001"
+        assert (chapter_dir / "900001-c1.pdf").is_file()
+        assert (chapter_dir / "900001-c2.pdf").is_file()
+        assert not (chapter_dir / "p1.pdf").exists()
     finally:
         JmModuleConfig.CLASS_DOWNLOADER = previous_downloader
         WebProgressDownloader.configure(None)

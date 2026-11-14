@@ -404,7 +404,7 @@ class MangaRepository(BaseRepository):  # pylint: disable=too-many-public-method
         page_count: Optional[int] = None,
         sha256: Optional[str] = None,
     ) -> MangaFile:
-        """为指定漫画添加一条 PDF 文件记录
+        """为指定漫画添加或更新整本合并 PDF 文件记录（chapter_index=0）
 
         Args:
             manga_id: 漫画ID
@@ -450,7 +450,10 @@ class MangaRepository(BaseRepository):  # pylint: disable=too-many-public-method
                 session.refresh(existing)
                 return existing
             existing_for_manga = session.scalars(
-                select(MangaFile).where(MangaFile.manga_id == manga_id)
+                select(MangaFile).where(
+                    MangaFile.manga_id == manga_id,
+                    MangaFile.chapter_index == 0,
+                )
             ).first()
             if existing_for_manga is not None:
                 existing_for_manga.display_name = os.path.basename(file_path)
@@ -470,6 +473,7 @@ class MangaRepository(BaseRepository):  # pylint: disable=too-many-public-method
                 return existing_for_manga
             manga_file = MangaFile(
                 manga_id=manga_id,
+                chapter_index=0,
                 display_name=os.path.basename(file_path),
                 file_type="pdf",
                 mime_type="application/pdf",
@@ -486,6 +490,121 @@ class MangaRepository(BaseRepository):  # pylint: disable=too-many-public-method
             session.refresh(manga_file)
             return manga_file
 
+    def add_chapter_file(  # pylint: disable=too-many-arguments
+        self,
+        manga_id: str,
+        chapter_index: int,
+        file_path: str,
+        page_count: Optional[int] = None,
+        photo_id: Optional[str] = None,
+        chapter_title: Optional[str] = None,
+    ) -> MangaFile:
+        """为指定漫画添加或更新一条章节 PDF 文件记录
+
+        按 (manga_id, chapter_index) 幂等 upsert：重复下载同一章节时更新既有
+        记录的路径与元数据，不产生重复行。保存成功后把漫画总页数同步为
+        全部就绪文件页数之和（即各章节 PDF 页数合计）。
+
+        Args:
+            manga_id: 漫画ID
+            chapter_index: 章节序号，从 1 开始；0 保留给整本合并文件
+            file_path: 章节 PDF 文件绝对路径
+            page_count: 章节 PDF 页数，未知时使用 0
+            photo_id: JM 章节照片 ID
+            chapter_title: 远程章节标题
+
+        Returns:
+            MangaFile: 已保存的章节文件记录
+        """
+        if chapter_index < 1:
+            raise ValueError(f"章节序号必须从 1 开始: {chapter_index}")
+        with self._get_session() as session:
+            if self.download_root is None:
+                raise ValueError("写入PDF文件前必须配置下载根目录")
+            manga = session.get(Manga, manga_id)
+            if manga is None:
+                raise ValueError(f"漫画记录不存在，无法写入文件: {manga_id}")
+            resolved_path = Path(file_path).resolve()
+            try:
+                relative_path = str(resolved_path.relative_to(self.download_root))
+            except ValueError as error:
+                raise ValueError("PDF文件路径必须位于下载根目录内") from error
+            if not resolved_path.is_file():
+                raise FileNotFoundError(f"PDF文件不存在: {resolved_path}")
+            file_size_bytes = resolved_path.stat().st_size
+
+            existing = session.scalars(
+                select(MangaFile).where(
+                    MangaFile.manga_id == manga_id,
+                    MangaFile.chapter_index == chapter_index,
+                )
+            ).first()
+            if existing is None:
+                # 同一路径可能登记在其他章节序号下（重下时章节顺序变化），一并归位
+                existing = session.scalars(
+                    select(MangaFile).where(MangaFile.relative_path == relative_path)
+                ).first()
+                if existing is not None and existing.manga_id != manga_id:
+                    raise ValueError(
+                        f"PDF相对路径已属于漫画 {existing.manga_id}: {relative_path}"
+                    )
+            if existing is None:
+                existing = MangaFile(
+                    manga_id=manga_id,
+                    chapter_index=chapter_index,
+                    display_name=os.path.basename(file_path),
+                    file_type="pdf",
+                    mime_type="application/pdf",
+                    file_size_bytes=file_size_bytes,
+                    page_count=page_count or 0,
+                    status="ready",
+                    updated_at=utc_now(),
+                    relative_path=relative_path,
+                )
+                session.add(existing)
+            else:
+                existing.chapter_index = chapter_index
+                existing.display_name = os.path.basename(file_path)
+                existing.file_type = "pdf"
+                existing.mime_type = "application/pdf"
+                existing.file_size_bytes = file_size_bytes
+                existing.status = "ready"
+                existing.updated_at = utc_now()
+                existing.last_verified_at = None
+                existing.sha256 = None
+                if page_count is not None:
+                    existing.page_count = page_count
+                existing.relative_path = relative_path
+            if photo_id is not None:
+                existing.photo_id = photo_id
+            if chapter_title is not None:
+                existing.chapter_title = chapter_title
+            # 章节化后漫画总页数 = 各就绪章节 PDF 页数之和
+            session.flush()
+            manga.page_count = self._sum_ready_page_counts(session, manga_id)
+            manga.updated_at = utc_now()
+            link_imported_favorites(session, manga_id)
+            session.commit()
+            session.refresh(existing)
+            return existing
+
+    @staticmethod
+    def _sum_ready_page_counts(session: Any, manga_id: str) -> int:
+        """汇总指定漫画全部就绪文件记录的页数（整本记录即其自身页数）。
+
+        调用方需先 session.flush()，确保本次事务内的页数变更参与汇总
+        （仓储会话关闭 autoflush）。
+        """
+        return int(
+            session.scalar(
+                select(func.coalesce(func.sum(MangaFile.page_count), 0)).where(
+                    MangaFile.manga_id == manga_id,
+                    MangaFile.status == "ready",
+                )
+            )
+            or 0
+        )
+
     def get_file(self, file_id: int) -> Optional[MangaFile]:
         """按主键查询 PDF 文件记录
 
@@ -499,7 +618,11 @@ class MangaRepository(BaseRepository):  # pylint: disable=too-many-public-method
             return session.get(MangaFile, file_id)
 
     def update_page_count(self, file_id: int, page_count: int) -> bool:
-        """按阅读器解析的实际页数同步文件和漫画，在一个事务内完成。"""
+        """按阅读器解析的实际页数同步文件和漫画，在一个事务内完成。
+
+        章节化布局下漫画总页数为各就绪文件页数之和；整本记录（单文件）
+        汇总结果即该文件自身页数，语义不变。
+        """
         if page_count <= 0:
             raise ValueError("PDF页数必须大于 0")
         with self._get_session() as session:
@@ -509,12 +632,15 @@ class MangaRepository(BaseRepository):  # pylint: disable=too-many-public-method
             manga = session.get(Manga, manga_file.manga_id)
             if manga is None:
                 raise RuntimeError("PDF关联的漫画记录不存在")
-            # 当前 schema 限定一漫画一个最终 PDF，漫画总页数等于文件实际页数。
-            if manga_file.page_count != page_count or manga.page_count != page_count:
+            if manga_file.page_count != page_count:
                 now = utc_now()
                 manga_file.page_count = page_count
                 manga_file.updated_at = now
-                manga.page_count = page_count
+                # 先 flush 使本次页数变更参与汇总（会话关闭 autoflush）
+                session.flush()
+                manga.page_count = self._sum_ready_page_counts(
+                    session, manga_file.manga_id
+                )
                 manga.updated_at = now
                 session.commit()
             return True

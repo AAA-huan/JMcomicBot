@@ -76,7 +76,7 @@ class Manga(Base):
 
 
 class MangaFile(Base):
-    """漫画PDF文件表，记录漫画对应的一个或多个PDF文件"""
+    """漫画PDF文件表，记录漫画的一个整本合并文件或多个章节 PDF 文件"""
 
     __tablename__ = "manga_file"
     __table_args__ = (
@@ -84,12 +84,27 @@ class MangaFile(Base):
             "status IN ('ready', 'missing', 'corrupted', 'deleting', 'deleted', 'invalid_path')",
             name="ck_manga_file_status",
         ),
-        UniqueConstraint("manga_id", name="uq_manga_file_manga_id"),
+        UniqueConstraint(
+            "manga_id", "chapter_index", name="uq_manga_file_manga_chapter"
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     manga_id: Mapped[str] = mapped_column(
         ForeignKey("manga.id", ondelete="CASCADE"), index=True
+    )
+    # 章节序号：0 表示旧整本合并文件，章节文件从 1 开始
+    chapter_index: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        comment="章节序号，0=整本（旧合并文件），章节从 1 开始",
+    )
+    photo_id: Mapped[Optional[str]] = mapped_column(
+        String(32), nullable=True, comment="JM 章节照片 ID，整本记录为空"
+    )
+    chapter_title: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True, comment="远程章节标题，整本记录为空"
     )
     relative_path: Mapped[str] = mapped_column(String(1024), unique=True)
     display_name: Mapped[str] = mapped_column(String(512), default="")
@@ -171,6 +186,13 @@ class ReadingSetting(Base):
         default=1,
         server_default=text("1"),
         comment="连续模式预加载页数半径",
+    )
+    auto_next_chapter: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("1"),
+        comment="读完当前章自动进入下一章",
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
@@ -444,7 +466,7 @@ class OperationTask(Base):
     __table_args__ = (
         CheckConstraint(
             "task_type IN ('download', 'scan', 'repair', 'delete', 'backup', "
-            "'verify', 'blacklist', 'send')",
+            "'verify', 'blacklist', 'send', 'split', 'check_update')",
             name="ck_operation_task_type",
         ),
         CheckConstraint(
@@ -478,6 +500,10 @@ class OperationTask(Base):
     stage: Mapped[str] = mapped_column(String(64), nullable=False, default="queued")
     progress: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     manga_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    # 任务执行参数：如下载模式（album/sync_missing）、批量检查报告等
+    detail: Mapped[Optional[Dict[str, Any]]] = mapped_column(
+        JSON, nullable=True, comment="任务执行参数，如下载模式与批量检查结果"
+    )
     requested_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     summary: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)

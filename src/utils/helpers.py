@@ -90,9 +90,20 @@ def cleanup_failed_downloads(download_path: str) -> int:
                 logger.info("清理中断下载遗留的临时目录: temp")
                 shutil.rmtree(item_path, ignore_errors=True)
                 cleaned_count += 1
+            elif item == "temp-merge":
+                # 发送用临时合并 PDF 可随时再生成，启动时整体清理残留文件
+                logger.info("清理中断发送遗留的临时合并目录: temp-merge")
+                shutil.rmtree(item_path, ignore_errors=True)
+                cleaned_count += 1
             elif re.match(r"^\d+", item):
-                pdf_file = os.path.join(download_path, f"{item}.pdf")
-                if not os.path.exists(pdf_file):
+                # 章节化布局下成功的下载以 downloads/{漫画ID}/ 目录存放章节 PDF；
+                # 仅当目录内完全没有 PDF 文件时才视为下载失败残留并清理
+                has_pdf = any(
+                    nested.endswith(".pdf")
+                    for _root, _dirs, files in os.walk(item_path)
+                    for nested in files
+                )
+                if not has_pdf:
                     logger.info(f"清理下载失败的漫画文件夹: {item}")
                     shutil.rmtree(item_path)
                     cleaned_count += 1
