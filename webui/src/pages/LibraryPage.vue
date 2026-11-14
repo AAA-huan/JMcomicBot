@@ -15,14 +15,18 @@ import {
 } from '@/api/folders'
 import {
   batchBlacklistMangas,
+  batchCheckUpdates,
   batchDeleteMangas,
+  batchSyncUpdates,
   batchUnblacklistMangas,
   blacklistManga,
   deleteManga,
   listMangas,
   unblacklistManga,
+  type BatchCheckReportItem,
 } from '@/api/mangas'
-import { requestDownloads } from '@/api/tasks'
+import { getTask, requestDownloads } from '@/api/tasks'
+import { useEventSubscription } from '@/api/eventStream'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import PaginationBar from '@/components/PaginationBar.vue'
@@ -533,6 +537,97 @@ function chapterBadge(
   }
 }
 
+// 全库批量检查更新：后台任务逐本对比，完成后弹报告对话框
+const batchCheckLoading = ref(false)
+const batchCheckTaskId = ref<string | null>(null)
+const batchCheckDialog = ref(false)
+const batchCheckReport = ref<BatchCheckReportItem[]>([])
+const batchCheckSelected = ref<string[]>([])
+const batchSyncLoading = ref(false)
+
+async function startBatchCheck(): Promise<void> {
+  if (batchCheckLoading.value) return
+  batchCheckLoading.value = true
+  try {
+    const result = await batchCheckUpdates()
+    batchCheckTaskId.value = result.task_id
+    toast.success('批量检查更新任务已创建，可在任务页查看进度')
+  } catch (err) {
+    toast.error(errorMessage(err))
+  } finally {
+    batchCheckLoading.value = false
+  }
+}
+
+// 批量检查任务成功后拉取报告并弹出结果对话框
+useEventSubscription((event) => {
+  if (event.type !== 'task.updated') return
+  const data = event.data as { id?: string; status?: string }
+  if (
+    batchCheckTaskId.value === null ||
+    data.id !== batchCheckTaskId.value ||
+    data.status !== 'succeeded'
+  ) {
+    return
+  }
+  void openBatchCheckReport(batchCheckTaskId.value)
+})
+
+/** 报告中可勾选同步的漫画（有缺失且检查未失败）。 */
+const syncableReportIds = computed(() =>
+  batchCheckReport.value
+    .filter((item) => item.missing_count > 0 && !item.error)
+    .map((item) => item.manga_id),
+)
+
+function toggleBatchCheckSelected(): void {
+  if (batchCheckSelected.value.length === syncableReportIds.value.length) {
+    batchCheckSelected.value = []
+  } else {
+    batchCheckSelected.value = [...syncableReportIds.value]
+  }
+}
+
+async function openBatchCheckReport(taskId: string): Promise<void> {
+  try {
+    const task = await getTask(taskId)
+    const reports = task.detail?.result ?? []
+    batchCheckReport.value = reports
+    batchCheckSelected.value = reports
+      .filter((item) => item.missing_count > 0 && !item.error)
+      .map((item) => item.manga_id)
+    batchCheckDialog.value = true
+    batchCheckTaskId.value = null
+  } catch (err) {
+    toast.error(errorMessage(err))
+  }
+}
+
+/** 批量同步所选漫画的缺失章节；每本一个下载任务。 */
+async function syncSelectedMissing(): Promise<void> {
+  if (batchSyncLoading.value || batchCheckSelected.value.length === 0) return
+  batchSyncLoading.value = true
+  try {
+    const result = await batchSyncUpdates([...batchCheckSelected.value])
+    const queued = result.items.filter((item) => item.status === 'queued').length
+    const failed = result.items.filter((item) => item.status === 'failed')
+    toast.success(
+      `已提交 ${queued} 个同步更新任务` +
+        (failed.length > 0
+          ? `，${failed.length} 个失败：${failed
+              .map((item) => `${item.manga_id}（${item.error}）`)
+              .join('、')}`
+          : ''),
+    )
+    batchCheckDialog.value = false
+    await load()
+  } catch (err) {
+    toast.error(errorMessage(err))
+  } finally {
+    batchSyncLoading.value = false
+  }
+}
+
 function applySearch(): void {
   const keyword = filters.keyword.trim()
   if (filters.scope === 'tag') {
@@ -957,6 +1052,17 @@ watch(
             @click="openBatchBlacklist('remove')"
           >
             批量解除
+          </v-btn>
+          <v-btn
+            variant="tonal"
+            size="small"
+            density="comfortable"
+            prepend-icon="mdi-cloud-check-outline"
+            :loading="batchCheckLoading"
+            :disabled="batchCheckLoading || mangas.length === 0"
+            @click="startBatchCheck"
+          >
+            检查全部更新
           </v-btn>
           <v-btn icon="mdi-refresh" variant="text" aria-label="刷新" @click="load" />
         </div>
@@ -1433,5 +1539,78 @@ watch(
         />
       </div>
     </ConfirmDialog>
+
+    <v-dialog v-model="batchCheckDialog" max-width="640">
+      <v-card>
+        <v-card-title class="text-subtitle-1">检查更新结果</v-card-title>
+        <v-card-text>
+          <div
+            v-if="batchCheckReport.length === 0"
+            class="text-body-2 text-medium-emphasis"
+          >
+            没有可检查的漫画。
+          </div>
+          <template v-else>
+            <div class="d-flex align-center mb-2">
+              <v-checkbox-btn
+                label="全选可同步漫画"
+                :model-value="batchCheckSelected.length === syncableReportIds.length"
+                :indeterminate="
+                  batchCheckSelected.length > 0 &&
+                    batchCheckSelected.length < syncableReportIds.length
+                "
+                hide-details
+                @update:model-value="toggleBatchCheckSelected"
+              />
+              <v-spacer />
+              <v-btn
+                variant="tonal"
+                color="primary"
+                size="small"
+                prepend-icon="mdi-cloud-download-outline"
+                :loading="batchSyncLoading"
+                :disabled="batchCheckSelected.length === 0"
+                @click="syncSelectedMissing"
+              >
+                同步所选（{{ batchCheckSelected.length }}）
+              </v-btn>
+            </div>
+            <div class="d-flex flex-column" style="max-height: 380px; overflow-y: auto">
+              <v-checkbox
+                v-for="item in batchCheckReport"
+                :key="item.manga_id"
+                v-model="batchCheckSelected"
+                :value="item.manga_id"
+                density="compact"
+                hide-details
+                :disabled="item.missing_count === 0 || item.error !== null"
+              >
+                <template #label>
+                  <span class="text-body-2">
+                    {{ item.title || item.manga_id }}
+                    <span class="text-caption text-medium-emphasis">
+                      · 远程 {{ item.remote_count }} 章 / 本地
+                      {{ item.local_count }} 章
+                    </span>
+                    <v-chip
+                      size="x-small"
+                      variant="tonal"
+                      class="ml-1"
+                      :color="item.error ? 'error' : item.missing_count > 0 ? 'warning' : 'success'"
+                    >
+                      {{ item.error ? '检查失败' : item.missing_count > 0 ? `缺 ${item.missing_count} 章` : '已齐全' }}
+                    </v-chip>
+                  </span>
+                </template>
+              </v-checkbox>
+            </div>
+          </template>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="batchCheckDialog = false">关闭</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </div>
 </template>

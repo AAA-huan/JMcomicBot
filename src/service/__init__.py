@@ -6,6 +6,10 @@ from src.service.data_migration_service import DataImportError, DataMigrationSer
 from src.service.download_service import DownloadQueueService
 from src.service.manga_blacklist_service import MangaBlacklistService
 from src.service.manga_service import MangaFileDownloadError, MangaService
+from src.service.manga_update_service import (
+    MangaUpdateError,
+    MangaUpdateService,
+)
 from src.service.operation_context import OperationContext
 from src.service.operation_task_service import OperationTaskService
 from src.service.option_file_service import OptionFileService
@@ -61,6 +65,8 @@ __all__ = [
     "MangaDeleteResult",
     "MangaFileDownloadError",
     "MangaService",
+    "MangaUpdateError",
+    "MangaUpdateService",
     "OperationContext",
     "OperationTaskService",
     "OptionFileService",

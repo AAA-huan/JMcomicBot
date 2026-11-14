@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,8 @@ class TaskResult:  # pylint: disable=too-many-instance-attributes
     summary: str
     error_code: Optional[str]
     error_message: Optional[str]
+    # 任务执行参数（如下载模式、批量检查报告），无参数任务为 None
+    detail: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)

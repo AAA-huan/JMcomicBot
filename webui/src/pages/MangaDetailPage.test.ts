@@ -117,18 +117,19 @@ it('操作按钮无前置空白，小尺寸平铺并保留换行兜底', async (
   )
 
   const buttons = actions.findAllComponents(VBtn)
-  // 整本记录无未读章节时显示「重新阅读」；导出按钮组（合并PDF/章节zip）
-  expect(buttons).toHaveLength(10)
+  // 导出按钮组（合并PDF/章节zip）与检查更新、同步更新（有缺失时出现）
+  expect(buttons).toHaveLength(11)
   expect(buttons[0].text()).toBe('编辑元数据')
   expect(buttons[1].text()).toBe('查询同作者')
   expect(buttons[2].text()).toBe('继续阅读')
   expect(buttons[3].text()).toBe('下载合并PDF')
   expect(buttons[4].text()).toBe('章节zip')
-  expect(buttons[5].text()).toBe('请求下载')
-  expect(buttons[6].text()).toBe('收藏')
-  expect(buttons[7].text()).toBe('拉黑')
-  expect(buttons[8].text()).toBe('加入文件夹')
-  expect(buttons[9].text()).toBe('删除漫画')
+  expect(buttons[5].text()).toBe('检查更新')
+  expect(buttons[6].text()).toBe('请求下载')
+  expect(buttons[7].text()).toBe('收藏')
+  expect(buttons[8].text()).toBe('拉黑')
+  expect(buttons[9].text()).toBe('加入文件夹')
+  expect(buttons[10].text()).toBe('删除漫画')
   for (const button of buttons) {
     expect(button.props('size')).toBe('small')
     expect(button.props('density')).toBe('comfortable')

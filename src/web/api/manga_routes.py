@@ -2,7 +2,7 @@
 
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Callable, List, Optional
+from typing import Annotated, Callable, List, NoReturn, Optional
 
 import os
 
@@ -16,6 +16,7 @@ from src.service import (
     BlacklistBatchResult,
     BlacklistOutcome,
     MangaDeleteOutcome,
+    MangaUpdateError,
 )
 from src.service.manga_service import (
     ADMIN_FAVORITE_DELETE_MESSAGE,
@@ -73,6 +74,18 @@ class MangaBatchUnblacklistRequest(BaseModel):
     manga_ids: List[str] = Field(min_length=1, max_length=BATCH_DELETE_LIMIT)
 
 
+class MangaBatchCheckUpdateRequest(BaseModel):
+    """批量检查更新请求；manga_ids 缺省为全部本地漫画。"""
+
+    manga_ids: Optional[List[str]] = Field(default=None, max_length=BATCH_DELETE_LIMIT)
+
+
+class MangaBatchSyncUpdateRequest(BaseModel):
+    """批量同步更新请求。"""
+
+    manga_ids: List[str] = Field(min_length=1, max_length=BATCH_DELETE_LIMIT)
+
+
 def _blacklist_batch_payload(result: BlacklistBatchResult) -> dict[str, object]:
     """把批量黑名单结果转换为稳定响应结构。"""
     return {
@@ -116,6 +129,11 @@ def _parse_chapter_param(chapters: Optional[str]) -> Optional[List[int]]:
             raise ApiError(400, "INVALID_CHAPTERS", f"章节序号必须从 1 开始: {token}")
         chapter_list.append(index)
     return chapter_list or None
+
+
+def _raise_update_error(error: MangaUpdateError) -> NoReturn:
+    """把检查/同步更新失败映射为明确的 HTTP 错误；必然抛出，不返回。"""
+    raise ApiError(error.status, error.error_code, str(error))
 
 
 def _raise_export_error(error: MangaFileDownloadError) -> None:
@@ -285,6 +303,73 @@ def create_manga_router(
             ),
             background=background,
         )
+
+    @router.post("/mangas/check-updates", status_code=202)
+    def batch_check_manga_updates(
+        request: Request,
+        authenticated: Annotated[AuthenticatedSession, Depends(authenticate)],
+        body: Optional[MangaBatchCheckUpdateRequest] = None,
+    ) -> dict[str, object]:
+        """批量检查更新：创建后台任务，逐本对比远程章节，报告在任务页读取。"""
+        context = build_operation_context(request, authenticated)
+        manga_ids = (
+            list(body.manga_ids)
+            if body is not None and body.manga_ids is not None
+            else None
+        )
+        try:
+            task = dependencies.manga_update_service.start_batch_check(
+                manga_ids, context
+            )
+        except MangaUpdateError as error:
+            _raise_update_error(error)
+        return {"task_id": task.id, "status": task.status}
+
+    @router.post("/mangas/sync-updates")
+    def batch_sync_manga_updates(
+        body: MangaBatchSyncUpdateRequest,
+        request: Request,
+        authenticated: Annotated[AuthenticatedSession, Depends(authenticate)],
+    ) -> dict[str, object]:
+        """对确认缺失的漫画批量发起同步更新，单本失败不中断批次。"""
+        context = build_operation_context(request, authenticated)
+        try:
+            items = dependencies.manga_update_service.batch_sync_updates(
+                list(body.manga_ids), context
+            )
+        except MangaUpdateError as error:
+            _raise_update_error(error)
+        return {"items": items}
+
+    @router.post("/mangas/{manga_id}/check-update")
+    def check_manga_update(
+        manga_id: str,
+        request: Request,
+        authenticated: Annotated[AuthenticatedSession, Depends(authenticate)],
+    ) -> dict[str, object]:
+        """检查单本漫画的远程章节更新，返回缺失清单并刷新站点快照。"""
+        context = build_operation_context(request, authenticated)
+        try:
+            result = dependencies.manga_update_service.check_update(manga_id, context)
+        except MangaUpdateError as error:
+            _raise_update_error(error)
+        return result
+
+    @router.post("/mangas/{manga_id}/sync-update")
+    def sync_manga_update(
+        manga_id: str,
+        request: Request,
+        authenticated: Annotated[AuthenticatedSession, Depends(authenticate)],
+    ) -> dict[str, object]:
+        """把远程缺失章节加入下载队列（只下载缺失章节）。"""
+        context = build_operation_context(request, authenticated)
+        try:
+            result = dependencies.manga_update_service.request_sync_update(
+                manga_id, context
+            )
+        except MangaUpdateError as error:
+            _raise_update_error(error)
+        return result
 
     def change_favorite(
         manga_id: str,

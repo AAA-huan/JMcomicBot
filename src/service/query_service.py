@@ -144,6 +144,8 @@ class OperationTaskResult:  # pylint: disable=too-many-instance-attributes
     started_at: Optional[datetime]
     updated_at: datetime
     finished_at: Optional[datetime]
+    # 任务执行参数（如批量检查更新报告），无参数任务为 None
+    detail: Optional[Dict[str, Any]] = None
 
 
 class MangaQueryService:
@@ -307,6 +309,7 @@ class TaskQueryService:
             started_at=task.started_at,
             updated_at=task.updated_at,
             finished_at=task.finished_at,
+            detail=task.detail,
         )
 
     def list(

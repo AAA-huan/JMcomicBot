@@ -47,6 +47,7 @@ from src.service import (
     DownloadQueueService,
     MangaBlacklistService,
     MangaService,
+    MangaUpdateService,
     OperationContext,
     OperationTaskService,
     OptionFileService,
@@ -286,6 +287,13 @@ class MangaBot:  # pylint: disable=too-many-instance-attributes
                 self.config_manager.config_dict["BLACKLIST_DELETE_BINDING"]
             ),
         )
+        # 检查更新服务：远程章节对比与缺失章节同步，远程请求使用独立客户端
+        self.manga_update_service = MangaUpdateService(
+            manga_repository=self.manga_repo,
+            audit_repository=self.audit_event_repo,
+            operation_task_service=self.operation_task_service,
+            download_queue=self.download_manager,
+        )
         # 阅读进度服务：WebUI 阅读器读写，文件存在性与页数补齐在服务层校验
         self.reading_progress_service = ReadingProgressService(
             self.reading_progress_repo,
@@ -444,6 +452,7 @@ class MangaBot:  # pylint: disable=too-many-instance-attributes
                         task_query_service=self.task_query_service,
                         system_service=self.system_service,
                         manga_service=self.manga_service,
+                        manga_update_service=self.manga_update_service,
                         manga_blacklist_service=self.manga_blacklist_service,
                         download_service=self.download_service,
                         message_manager=self.message_manager,

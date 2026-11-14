@@ -14,10 +14,13 @@ import {
 } from '@/api/folders'
 import {
   blacklistManga,
+  checkMangaUpdate,
   deleteManga,
   getManga,
   patchManga,
+  syncMangaUpdate,
   unblacklistManga,
+  type UpdateCheckResult,
 } from '@/api/mangas'
 import { requestDownloads } from '@/api/tasks'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -385,6 +388,61 @@ async function handleDownload(): Promise<void> {
   }
 }
 
+// 检查更新：拉取远程章节列表并与本地对比，结果展示在章节卡片内
+const checkingUpdate = ref(false)
+const checkResult = ref<UpdateCheckResult | null>(null)
+
+async function runCheckUpdate(): Promise<void> {
+  if (checkingUpdate.value) return
+  checkingUpdate.value = true
+  try {
+    checkResult.value = await checkMangaUpdate(mangaId)
+    // 检查更新会刷新 remote_metadata，重新拉取详情保持页面一致
+    if (manga.value) {
+      manga.value = await getManga(mangaId)
+      await loadProgresses(manga.value.files)
+    }
+    toast.success('检查更新完成')
+  } catch (err) {
+    toast.error(errorMessage(err))
+  } finally {
+    checkingUpdate.value = false
+  }
+}
+
+// 同步更新：把缺失章节加入下载队列（仅 WebUI 入口）
+const syncConfirm = ref(false)
+const syncLoading = ref(false)
+
+const missingChapterCountFromCheck = computed(
+  () => checkResult.value?.missing_chapters.length ?? 0,
+)
+
+function askSyncUpdate(): void {
+  if (!checkResult.value || missingChapterCountFromCheck.value === 0) return
+  syncConfirm.value = true
+}
+
+async function confirmSyncUpdate(): Promise<void> {
+  if (syncLoading.value) return
+  syncLoading.value = true
+  try {
+    const result = await syncMangaUpdate(mangaId)
+    syncConfirm.value = false
+    if (result.status === 'duplicate') {
+      toast.success('该漫画已有进行中的下载任务')
+    } else {
+      toast.success('同步更新任务已加入队列，可在任务页查看进度')
+    }
+    await load()
+  } catch (err) {
+    toast.error(errorMessage(err))
+    syncConfirm.value = false
+  } finally {
+    syncLoading.value = false
+  }
+}
+
 async function confirmDelete(): Promise<void> {
   deleteLoading.value = true
   try {
@@ -626,6 +684,28 @@ onMounted(load)
             variant="tonal"
             size="small"
             density="comfortable"
+            prepend-icon="mdi-cloud-check-outline"
+            :loading="checkingUpdate"
+            :disabled="manga.status === 'deleted'"
+            @click="runCheckUpdate"
+          >
+            检查更新
+          </v-btn>
+          <v-btn
+            v-if="manga.status !== 'favorited' && missingChapterCountFromCheck > 0"
+            variant="tonal"
+            color="warning"
+            size="small"
+            density="comfortable"
+            prepend-icon="mdi-cloud-download-outline"
+            @click="askSyncUpdate"
+          >
+            同步更新（缺 {{ missingChapterCountFromCheck }} 章）
+          </v-btn>
+          <v-btn
+            variant="tonal"
+            size="small"
+            density="comfortable"
             prepend-icon="mdi-download"
             :loading="actionLoading"
             @click="handleDownload"
@@ -713,6 +793,47 @@ onMounted(load)
       <v-card>
         <v-card-title class="text-subtitle-1">章节文件</v-card-title>
         <v-progress-linear v-if="loading" indeterminate />
+
+        <v-alert
+          v-if="checkResult"
+          variant="tonal"
+          density="compact"
+          class="mx-4 mt-3"
+          :type="checkResult.cannot_compare
+            ? 'warning'
+            : missingChapterCountFromCheck > 0 ? 'info' : 'success'"
+        >
+          <div class="text-body-2">
+            远程 {{ checkResult.remote_count }} 章 / 本地
+            {{ checkResult.local_count }} 章
+            <template v-if="checkResult.cannot_compare">
+              · 本地为整本合并文件，无法按章节比对，请先在维护页执行章节化拆分或重新下载
+            </template>
+            <template v-else-if="missingChapterCountFromCheck > 0">
+              · 缺 {{ missingChapterCountFromCheck }} 章
+            </template>
+            <template v-else>· 章节已齐全</template>
+            <template v-if="manga.status === 'favorited'">
+              · 该漫画尚未下载，请使用「请求下载」入库
+            </template>
+          </div>
+          <div
+            v-if="!checkResult.cannot_compare && checkResult.remote_chapters.length > 0"
+            class="d-flex flex-wrap ga-1 mt-2"
+          >
+            <v-chip
+              v-for="chapter in checkResult.remote_chapters"
+              :key="chapter.photo_id"
+              size="x-small"
+              variant="tonal"
+              :color="chapter.downloaded ? 'success' : 'warning'"
+            >
+              第{{ chapter.index }}章
+              {{ chapter.title || chapter.photo_id }}
+              {{ chapter.downloaded ? '· 已有' : '· 未下载' }}
+            </v-chip>
+          </div>
+        </v-alert>
 
         <EmptyState
           v-if="manga.files.length === 0"
@@ -957,6 +1078,15 @@ onMounted(load)
       :text="`本地缺少 ${missingChapterCount} 章，导出仅包含已有 ${manga?.ready_chapter_count ?? 0} 章；可先「检查更新」并同步缺失章节补全。是否继续导出？`"
       confirm-text="继续导出"
       @confirm="confirmExport"
+    />
+
+    <ConfirmDialog
+      v-model="syncConfirm"
+      title="同步更新缺失章节？"
+      :text="`远程检查发现本地缺少 ${missingChapterCountFromCheck} 章，将创建同步更新任务逐章下载入库（不影响已有章节）。`"
+      confirm-text="开始同步"
+      :loading="syncLoading"
+      @confirm="confirmSyncUpdate"
     />
 
     <ConfirmDialog

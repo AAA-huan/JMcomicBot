@@ -66,6 +66,18 @@ export interface OperationTask {
   started_at: string | null
   updated_at: string
   finished_at: string | null
+  /** 任务执行参数（如批量检查更新报告），无参数任务为 null。 */
+  detail?: {
+    manga_ids?: string[] | null
+    result?: {
+      manga_id: string
+      title: string
+      remote_count: number
+      local_count: number
+      missing_count: number
+      error: string | null
+    }[]
+  } | null
 }
 
 export interface QueueStatus {

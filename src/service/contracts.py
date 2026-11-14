@@ -75,8 +75,19 @@ class DownloadQueueGateway(Protocol):
         manga_id: str,
         task_id: str,
         context: Optional[OperationContext] = None,
+        mode: str = "album",
     ) -> bool:
         """把既有任务记录重新装入内存队列（批量重试与启动续传共用）。"""
+        raise NotImplementedError
+
+    def request_sync_update(
+        self,
+        manga_id: str,
+        context: OperationContext,
+        missing_count: int,
+        notifier: Optional[DownloadNotifier] = None,
+    ) -> DownloadRequestItem:
+        """请求同步更新：只补缺失章节，绕过整本已下载拦截。"""
         raise NotImplementedError
 
     def pause(self) -> bool:
@@ -256,6 +267,8 @@ class TaskService(Protocol):
         task_type: str,
         context: OperationContext,
         manga_id: Optional[str] = None,
+        summary: Optional[str] = None,
+        detail: Optional[Dict[str, Any]] = None,
     ) -> TaskResult:
         """创建任务并返回稳定任务快照。"""
         raise NotImplementedError
@@ -306,6 +319,10 @@ class TaskService(Protocol):
 
     def get(self, task_id: str) -> Optional[TaskResult]:
         """按任务 ID 返回任务快照，不存在时返回 None。"""
+        raise NotImplementedError
+
+    def update_detail(self, task_id: str, detail: Dict[str, Any]) -> TaskResult:
+        """回写任务执行参数（如批量检查结果报告）。"""
         raise NotImplementedError
 
     def find_active_download(self, manga_id: str) -> Optional[TaskResult]:

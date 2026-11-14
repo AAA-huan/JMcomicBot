@@ -22,6 +22,7 @@ from src.database.repositories import (
 from src.service import OperationContext, SettingsService, TaskService
 from src.service.contracts import DownloadNotifier
 from src.service.manga_service import ADMIN_FAVORITE_DELETE_MESSAGE
+from src.service.manga_update_service import compute_missing_chapters
 from src.service.results import (
     DownloadRecoveryResult,
     DownloadRequestItem,
@@ -72,6 +73,8 @@ class DownloadQueueItem:
     context: OperationContext
     operation_task_id: Optional[str]
     notifier: Optional[DownloadNotifier]
+    # 下载模式：album 整本下载；sync_missing 只补远程新增的缺失章节
+    mode: str = "album"
 
 
 def build_chapter_pdf_plugin_config(
@@ -604,6 +607,18 @@ class DownloadManager:
             # 用子类替换全局下载器，才能同时保留终端进度与 WebUI 事件
             self._start_progress_tracking(manga_id, operation_task_id)
 
+            # 同步更新模式：只补缺失章节，不重下整本
+            if item.mode == "sync_missing":
+                self._process_sync_missing_download(
+                    option,
+                    manga_id,
+                    episode_list,
+                    chapter_pdf_dir,
+                    operation_task_id,
+                    operation_context,
+                )
+                return
+
             # 整本下载，每章完成后由 after_photo 插件生成该章 PDF（含删除原图）
             result = jmcomic.download_album(manga_id, option=option)
             if isinstance(result, set):
@@ -707,6 +722,94 @@ class DownloadManager:
             self.operation_task_ids.pop(manga_id, None)
             if temp_download_dir is not None:
                 shutil.rmtree(temp_download_dir, ignore_errors=True)
+
+    def _process_sync_missing_download(  # pylint: disable=too-many-arguments, too-many-positional-arguments
+        self,
+        option: Any,
+        manga_id: str,
+        episode_list: List[Any],
+        chapter_pdf_dir: str,
+        operation_task_id: Optional[str],
+        operation_context: OperationContext,
+    ) -> None:
+        """同步更新任务：执行时重新对比本地章节，逐章补齐缺失章节 PDF
+
+        入队后远程可能又更新、本地可能已补齐，因此重新拉取对比（自愈），
+        只下载确实缺失的章节并逐章注册入库。
+        """
+        local_files = (
+            self.manga_repo.list_files(manga_id) if self.manga_repo is not None else []
+        )
+        missing, cannot_compare = compute_missing_chapters(episode_list, local_files)
+        if cannot_compare:
+            # 整本记录无法按章节比对，同步更新无法补缺，直接暴露错误
+            raise RuntimeError(
+                f"漫画 {manga_id} 仍为整本合并文件，无法执行章节同步更新"
+            )
+        missing_count = len(missing)
+        self.logger.info(f"同步更新漫画 {manga_id}: 待补 {missing_count} 章")
+        # 进度快照以缺失章数为总数，章节完成事件由下载器钩子推送
+        if self.progress_tracker is not None:
+            self.progress_tracker.start(manga_id, missing_count)
+        if missing_count == 0:
+            # 入队后本地已补齐（自愈）：任务直接成功，不再重复下载
+            self._finish_progress()
+            if self.operation_task_service is not None and operation_task_id:
+                self.operation_task_service.succeed(
+                    operation_task_id,
+                    metadata={
+                        "mode": "sync_missing",
+                        "chapter_count": 0,
+                        "page_count": 0,
+                    },
+                    context=operation_context,
+                )
+            return
+        downloaded_pages = 0
+        missing_photo_ids = {chapter["photo_id"] for chapter in missing}
+        for position, (photo_id, _photo_index, photo_title) in enumerate(
+            episode_list, start=1
+        ):
+            if str(photo_id) not in missing_photo_ids:
+                continue
+            if self._stop_event.is_set():
+                self.logger.info(f"程序正在关闭，漫画 {manga_id} 同步更新中止")
+                return
+            # 逐章下载，after_photo 章节插件同样触发生成该章 PDF
+            jmcomic.download_photo(photo_id, option=option)
+            source_path = Path(chapter_pdf_dir) / f"{photo_id}.pdf"
+            target_path = Path(chapter_pdf_dir) / f"{manga_id}-c{position}.pdf"
+            if not source_path.is_file():
+                raise RuntimeError(
+                    f"漫画 {manga_id} 第 {position} 章的同步下载产物缺失: "
+                    f"{source_path.name}"
+                )
+            os.replace(source_path, target_path)
+            chapter_pages = read_pdf_page_count(target_path)
+            downloaded_pages += chapter_pages
+            if self.manga_repo is not None:
+                self.manga_repo.add_chapter_file(
+                    manga_id=manga_id,
+                    chapter_index=position,
+                    file_path=str(target_path),
+                    page_count=chapter_pages,
+                    photo_id=str(photo_id),
+                    chapter_title=str(photo_title),
+                )
+            self.logger.info(
+                f"同步更新漫画 {manga_id}: 第 {position} 章已入库（{chapter_pages} 页）"
+            )
+        self._finish_progress()
+        if self.operation_task_service is not None and operation_task_id:
+            self.operation_task_service.succeed(
+                operation_task_id,
+                metadata={
+                    "mode": "sync_missing",
+                    "chapter_count": missing_count,
+                    "page_count": downloaded_pages,
+                },
+                context=operation_context,
+            )
 
     def _persist_download_results(  # pylint: disable=too-many-arguments, too-many-positional-arguments
         self,
@@ -925,17 +1028,87 @@ class DownloadManager:
             return None
         return self.operation_task_ids.get(manga_id)
 
+    def request_sync_update(
+        self,
+        manga_id: str,
+        context: OperationContext,
+        missing_count: int,
+        notifier: Optional[DownloadNotifier] = None,
+    ) -> DownloadRequestItem:
+        """请求同步更新：只补缺失章节，绕过整本已下载拦截
+
+        任务记录 detail.mode=sync_missing 供重启恢复重建队列项；
+        同漫画活动任务去重语义与普通下载一致。
+
+        Args:
+            manga_id: 漫画ID
+            context: 操作来源上下文
+            missing_count: 检查更新得到的缺失章节数（用于任务摘要）
+            notifier: 通知器；Web/系统来源传 None 表示静默
+
+        Returns:
+            DownloadRequestItem: 入队结果（queued 或 duplicate）
+
+        Raises:
+            RuntimeError: 下载队列已经停止时
+        """
+        with self._queue_state_lock:
+            if not self.queue_running:
+                raise RuntimeError("下载队列已停止")
+            if manga_id in self.queued_tasks or manga_id in self.downloading_mangas:
+                self.logger.info(f"漫画ID {manga_id} 已存在活动下载任务")
+                return DownloadRequestItem(
+                    manga_id=manga_id,
+                    status="duplicate",
+                    task_id=self.operation_task_ids.get(manga_id),
+                )
+            operation_task_id = None
+            if self.operation_task_service is not None:
+                # 数据库活动任务优先：即使内存队列因重启丢失，也不能重复建任务
+                active = self.operation_task_service.find_active_download(manga_id)
+                if active is not None:
+                    self.logger.info(
+                        f"漫画ID {manga_id} 已有数据库活动任务 {active.id}，跳过同步更新入队"
+                    )
+                    return DownloadRequestItem(
+                        manga_id=manga_id, status="duplicate", task_id=active.id
+                    )
+                operation_task = self.operation_task_service.create(
+                    task_type="download",
+                    context=context,
+                    manga_id=manga_id,
+                    summary=f"同步更新缺失章节（{missing_count} 章）",
+                    detail={"mode": "sync_missing"},
+                )
+                operation_task_id = operation_task.id
+                self.operation_task_ids[manga_id] = operation_task.id
+            item = DownloadQueueItem(
+                manga_id=manga_id,
+                context=context,
+                operation_task_id=operation_task_id,
+                notifier=notifier,
+                mode="sync_missing",
+            )
+            self.queued_tasks[manga_id] = item
+            self.download_queue.put(item)
+        self.logger.info(f"漫画ID {manga_id} 的同步更新任务已加入队列")
+        return DownloadRequestItem(
+            manga_id=manga_id, status="queued", task_id=operation_task_id
+        )
+
     def enqueue_existing_task(
         self,
         manga_id: str,
         task_id: str,
         context: Optional[OperationContext] = None,
+        mode: str = "album",
     ) -> bool:
         """把既有任务记录重新装入内存队列（不新建数据库记录）。
 
         用于批量重试与启动续传：任务已在数据库中处于 queued 状态，
         只需装入内存队列即可被下载线程消费。notifier 为 None 表示静默
-        （QQ 上下文未持久化，恢复后不发送消息）。
+        （QQ 上下文未持久化，恢复后不发送消息）。mode 为任务执行模式
+        （album/sync_missing），由任务 detail 恢复。
 
         Returns:
             True 入队成功；False 已有同漫画活动任务，跳过
@@ -954,6 +1127,7 @@ class DownloadManager:
                 context=context or OperationContext.system(),
                 operation_task_id=task_id,
                 notifier=None,
+                mode=mode,
             )
             self.queued_tasks[manga_id] = item
             self.operation_task_ids[manga_id] = task_id
@@ -1029,6 +1203,8 @@ class DownloadManager:
                     task.manga_id,
                     task.id,
                     context=OperationContext.system(),
+                    # 重启恢复按任务 detail.mode 重建队列项（detail 为空按整本）
+                    mode=str((task.detail or {}).get("mode") or "album"),
                 )
             except RuntimeError as error:
                 self.logger.error(f"下载队列已停止，启动恢复中止: {error}")

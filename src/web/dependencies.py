@@ -9,6 +9,7 @@ from src.service import (
     DownloadService,
     MangaBlacklistService,
     MangaService,
+    MangaUpdateService,
     PageImageService,
     PermissionService,
     ReadingProgressService,
@@ -46,6 +47,7 @@ class WebDependencies:  # pylint: disable=too-many-instance-attributes
     task_query_service: TaskQueryService
     system_service: SystemService
     manga_service: MangaService
+    manga_update_service: MangaUpdateService
     manga_blacklist_service: MangaBlacklistService
     download_service: DownloadService
     message_manager: MessageManager
