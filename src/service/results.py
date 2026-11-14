@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,8 @@ class TaskResult:  # pylint: disable=too-many-instance-attributes
     summary: str
     error_code: Optional[str]
     error_message: Optional[str]
+    # 任务执行参数（如下载模式、批量检查报告），无参数任务为 None
+    detail: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -307,3 +309,15 @@ class BatchTaskResult:
     def failed_count(self) -> int:
         """失败或不可操作的数量。"""
         return len(self.items) - self.succeeded_count
+
+
+@dataclass(frozen=True)
+class SendFileResolution:
+    """QQ 发送命令的文件解析结果，整本与章节化布局统一为单文件发送。
+
+    章节化布局发送临时合并文件，cleanup_after_send 为 True 时文件发送
+    完成后由发送队列负责删除；整本记录直接发送原文件，不清理。
+    """
+
+    file_paths: Tuple[Path, ...]
+    cleanup_after_send: bool

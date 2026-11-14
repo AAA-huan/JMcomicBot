@@ -114,8 +114,8 @@ class TestDatabaseManager:
                 text("SELECT MAX(version) FROM schema_version")
             ).scalar()
 
-        assert alembic_version == "0032_manga_folders"
-        assert version == 32
+        assert alembic_version == "0033_manga_chapters"
+        assert version == 33
 
     def test_task_summary_migration_backfills_existing_tasks(self, tmp_path) -> None:
         """0021 应为旧任务回填摘要，且保留原有任务状态。"""
@@ -171,7 +171,7 @@ class TestDatabaseManager:
                 version = session.execute(
                     text("SELECT MAX(version) FROM schema_version")
                 ).scalar_one()
-            assert version == 32
+            assert version == 33
         finally:
             db.close()
 
@@ -212,7 +212,7 @@ class TestDatabaseManager:
                     .all()
                 )
 
-            assert versions == ["0032_manga_folders"]
+            assert versions == ["0033_manga_chapters"]
             assert backup_path.stat().st_mtime_ns == initial_backup_mtime
         finally:
             db.close()
@@ -286,7 +286,7 @@ class TestDatabaseManager:
     def test_stage_one_relations_and_uniqueness(
         self, db_manager: DatabaseManager
     ) -> None:
-        """一漫画一PDF及标签双向级联关系应由数据库保证。"""
+        """漫画内章节序号唯一及标签双向级联关系应由数据库保证。"""
         inspector = inspect(db_manager.engine)
         file_indexes = {
             index["name"]: index for index in inspector.get_indexes("manga_file")
@@ -297,7 +297,11 @@ class TestDatabaseManager:
         }
         relation_primary_key = inspector.get_pk_constraint("manga_tag")
 
-        assert file_indexes["uq_manga_file_manga_id"]["unique"] == 1
+        assert file_indexes["uq_manga_file_manga_chapter"]["unique"] == 1
+        assert file_indexes["uq_manga_file_manga_chapter"]["column_names"] == [
+            "manga_id",
+            "chapter_index",
+        ]
         assert file_indexes["uq_manga_file_relative_path"]["unique"] == 1
         assert relation_foreign_keys[("manga_id",)]["referred_table"] == "manga"
         assert relation_foreign_keys[("manga_id",)]["options"]["ondelete"] == "CASCADE"

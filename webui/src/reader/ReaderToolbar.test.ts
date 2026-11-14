@@ -76,7 +76,8 @@ describe('桌面端菜单', () => {
     const switches = document.querySelectorAll<HTMLInputElement>(
       'input[type="checkbox"]',
     )
-    expect(switches).toHaveLength(4)
+    // 连续翻页/点击翻页/反转/深色背景/读完自动下一章
+    expect(switches).toHaveLength(5)
     switches[0].click()
     await flushPromises()
     expect(wrapper.emitted('update:continuous')?.[0]).toEqual([true])

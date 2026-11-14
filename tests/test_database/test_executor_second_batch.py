@@ -69,6 +69,10 @@ class _DownloadManager:
         self.queued_tasks.clear()
         return cancelled_count
 
+    def is_download_active(self, manga_id: str) -> bool:
+        del manga_id
+        return False
+
 
 def _build_executor(  # pylint: disable=too-many-arguments
     download_path: str,
@@ -203,13 +207,19 @@ def test_tag_query_splits_spaces_like_parser(tmp_path) -> None:
 
 
 def test_chapter_count_messages_prefer_database(
-    tmp_path, manga_repo: MangaRepository, monkeypatch
+    tmp_path,
+    db_manager,
+    manga_repo: MangaRepository,
+    tag_repo: MangaTagRepository,
+    operation_task_service,
+    monkeypatch,
 ) -> None:
     """下载、发送、查询文案应展示 DB 章节数，而不是 PDF 文件数"""
     manga_id = "350234"
     pdf_path = tmp_path / f"{manga_id}-标题(25章).pdf"
     pdf_path.write_bytes(b"%PDF")
     _add_manga(manga_repo, manga_id, chapter_count=25)
+    manga_repo.add_file(manga_id, str(pdf_path))
 
     messages: List[str] = []
     sent_files: List[str] = []
@@ -222,16 +232,27 @@ def test_chapter_count_messages_prefer_database(
         *,
         source: str,
         requested_by: Optional[str],
+        **_kwargs: Any,
     ) -> None:
         del user_id, group_id, private, source, requested_by
         sent_files.append(file_path)
 
+    download_manager = _DownloadManager()
     executor = _build_executor(
         str(tmp_path),
         messages,
-        download_manager=_DownloadManager(),
+        download_manager=download_manager,
         manga_repo=manga_repo,
+        tag_repo=tag_repo,
         file_sender=file_sender,
+        manga_service=_build_manga_service(
+            str(tmp_path),
+            manga_repo,
+            tag_repo,
+            operation_task_service,
+            AuditEventRepository(db_manager),
+            download_manager,
+        ),
     )
 
     # 批量响应默认只展示失败详情，此处直接展开结果明细以验证发送文案。

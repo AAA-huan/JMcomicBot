@@ -62,3 +62,13 @@ export function applyDataImport(file: File): Promise<{ restart: boolean }> {
     formData,
   )
 }
+
+/** 章节化拆分创建的后台任务。 */
+export function chapterizeLibrary(
+  mangaIds: string[] | null,
+): Promise<{ task_id: string; status: string }> {
+  return apiRequest<{ task_id: string; status: string }>(
+    '/maintenance/chapterize',
+    { method: 'POST', body: { manga_ids: mangaIds } },
+  )
+}

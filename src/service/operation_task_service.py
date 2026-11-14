@@ -58,6 +58,18 @@ _AUDIT_EVENT_NAMES: Dict[str, Dict[str, str]] = {
         "failed": "send.failed",
         "cancelled": "send.cancelled",
     },
+    "split": {
+        "requested": "manga.chapterize_requested",
+        "succeeded": "manga.chapterized",
+        "failed": "manga.chapterize_failed",
+        "cancelled": "manga.chapterize_cancelled",
+    },
+    "check_update": {
+        "requested": "manga.batch_update_check_requested",
+        "succeeded": "manga.batch_update_check_completed",
+        "failed": "manga.batch_update_check_failed",
+        "cancelled": "manga.batch_update_check_cancelled",
+    },
 }
 
 
@@ -105,6 +117,7 @@ class OperationTaskService:
             summary=task.summary,
             error_code=task.error_code,
             error_message=task.error_message,
+            detail=task.detail,
         )
 
     def create(
@@ -113,10 +126,13 @@ class OperationTaskService:
         context: OperationContext,
         manga_id: Optional[str] = None,
         summary: Optional[str] = None,
+        detail: Optional[Dict[str, Any]] = None,
     ) -> TaskResult:
         """创建任务，并记录请求事件和审计。
 
-        summary 传入时覆盖按类型生成的默认摘要（如发送任务含文件名与目标）。
+        summary 传入时覆盖按类型生成的默认摘要（如发送任务含文件名与目标）；
+        detail 保存任务执行参数（如下载模式、批量检查范围），供重启恢复与
+        结果读取使用。
         """
         if task_type == "download" and manga_id is not None:
             active = self.task_repo.find_active_download(manga_id)
@@ -128,6 +144,7 @@ class OperationTaskService:
             context.actor_user_id or "",
             manga_id,
             summary,
+            detail,
         )
         self.event_repo.append(task.id, f"{task_type}.requested", "queued")
         self.audit_repo.record(
@@ -281,6 +298,11 @@ class OperationTaskService:
         """按任务 ID 返回任务快照，不存在时返回 None。"""
         task = self.task_repo.get(task_id)
         return self._to_result(task) if task is not None else None
+
+    def update_detail(self, task_id: str, detail: Dict[str, Any]) -> TaskResult:
+        """回写任务执行参数并发布 task.updated（批量检查结果报告等）。"""
+        task = self.task_repo.update_detail(task_id, detail)
+        return self._publish_task(self._to_result(task))
 
     def find_active_download(self, manga_id: str) -> Optional[TaskResult]:
         """查找同漫画尚未结束的下载任务。"""

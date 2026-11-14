@@ -49,6 +49,7 @@ def test_reading_setting_migration_and_guarded_downgrade(tmp_path) -> None:
         "reverse_click",
         "dark_background",
         "prefetch_pages",
+        "auto_next_chapter",
         "updated_at",
     }
     assert all(column["nullable"] is False for column in columns.values())

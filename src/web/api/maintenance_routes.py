@@ -54,6 +54,14 @@ class VerifyRequest(BaseModel):
     )
 
 
+class ChapterizeRequest(BaseModel):
+    """章节化拆分请求；manga_ids 缺省为全部整本候选。"""
+
+    manga_ids: Optional[List[Annotated[str, Field(pattern=r"^\d{1,32}$")]]] = Field(
+        default=None, min_length=1, max_length=100
+    )
+
+
 def _save_upload(file: UploadFile) -> Path:
     """把上传的 zip 流式写入系统临时文件，避免整包读入内存。"""
     with NamedTemporaryFile(
@@ -102,6 +110,27 @@ def create_maintenance_router(
             raise ApiError(
                 500, "DOWNLOAD_DIRECTORY_MISSING", "下载目录不存在，请检查配置"
             ) from error
+
+    @router.post("/maintenance/chapterize", status_code=status.HTTP_202_ACCEPTED)
+    def chapterize_library(
+        body: ChapterizeRequest,
+        request: Request,
+        authenticated: Annotated[AuthenticatedSession, Depends(authenticate)],
+    ) -> dict[str, object]:
+        """旧库章节化拆分：后台任务逐本把整本合并 PDF 切分为章节 PDF。
+
+        拆分会删除原合并 PDF，旧整本阅读进度随记录删除、章节进度重新开始；
+        逐本结果与计数在任务 detail.result 与任务页可见。
+        """
+        context = build_operation_context(request, authenticated)
+        manga_ids = (
+            list(dict.fromkeys(body.manga_ids)) if body.manga_ids is not None else None
+        )
+        try:
+            task = dependencies.chapterize_service.start(manga_ids, context)
+        except ValueError as error:
+            raise ApiError(400, "INVALID_CHAPTERIZE_REQUEST", str(error)) from error
+        return {"task_id": task.id, "status": task.status}
 
     @router.post("/maintenance/scan")
     def scan_library(

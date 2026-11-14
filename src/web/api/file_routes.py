@@ -4,7 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Callable, Dict, Literal
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -16,6 +16,8 @@ from src.service import (
 from src.service.web_auth_service import AuthenticatedSession
 from src.web.dependencies import WebDependencies
 from src.web.errors import ApiError
+
+from .common import build_operation_context
 
 AuthenticateCallable = Callable[..., AuthenticatedSession]
 
@@ -169,6 +171,36 @@ def create_file_router(
         if view is None:
             raise ApiError(404, "FILE_NOT_FOUND", "未找到指定文件")
         return asdict(view)
+
+    @router.delete("/files/{file_id}/progress")
+    def reset_reading_progress(
+        file_id: int,
+        request: Request,
+        authenticated: Annotated[AuthenticatedSession, Depends(authenticate)],
+    ) -> dict[str, object]:
+        """标记未读：删除阅读进度记录（审计 reading.progress_reset）。"""
+        context = build_operation_context(request, authenticated)
+        try:
+            dependencies.reading_progress_service.reset(file_id, context)
+        except ReadingProgressFileNotFoundError as error:
+            raise ApiError(404, "FILE_NOT_FOUND", "未找到指定文件") from error
+        return {"file_id": file_id, "reset": True}
+
+    @router.get("/files/{file_id}/chapter-sequence")
+    def get_chapter_sequence(
+        file_id: int,
+        _authenticated: Annotated[AuthenticatedSession, Depends(authenticate)],
+    ) -> dict[str, object]:
+        """返回同漫画的就绪章节阅读序列，供阅读器上一章/下一章导航。
+
+        整本记录（chapter_index=0）时序列仅含自身；章节化布局按章节序号
+        升序返回，current_index 为当前文件位置。
+        """
+        try:
+            return dependencies.manga_service.resolve_chapter_sequence(file_id)
+        except MangaFileDownloadError as error:
+            status_code = _ERROR_STATUS_CODES.get(error.error_code, 404)
+            raise ApiError(status_code, error.error_code, error.message) from error
 
     @router.put("/files/{file_id}/progress")
     def update_reading_progress(

@@ -349,3 +349,111 @@ class TestScanMangasScriptEntry:
             assert repo.get("123456") is not None
         finally:
             db_manager.close()
+
+
+class TestChapterLayoutScan:
+    """章节化两层布局扫描测试"""
+
+    def _write_pdf(self, path, pages: int) -> None:
+        from pypdf import PdfWriter
+
+        writer = PdfWriter()
+        for _ in range(pages):
+            writer.add_blank_page(width=72, height=72)
+        with open(path, "wb") as stream:
+            writer.write(stream)
+        writer.close()
+
+    def test_parse_chapter_filename(self) -> None:
+        from src.utils.manga_scanner import parse_chapter_filename
+
+        assert parse_chapter_filename("900001-c3.pdf") == ("900001", 3)
+        assert parse_chapter_filename("900001-C03.PDF") == ("900001", 3)
+        assert parse_chapter_filename("900001-标题(3章).pdf") is None
+
+    def test_scan_registers_chapter_files(
+        self, tmp_path, manga_repo: MangaRepository
+    ) -> None:
+        """章节子目录扫描应按章节序号注册章节记录并汇总页数。"""
+        chapter_dir = tmp_path / "900001"
+        chapter_dir.mkdir()
+        self._write_pdf(chapter_dir / "900001-c1.pdf", 1)
+        self._write_pdf(chapter_dir / "900001-c2.pdf", 2)
+
+        entries = scan_download_dir(str(tmp_path))
+        assert len(entries) == 1
+        assert entries[0].manga_id == "900001"
+        assert entries[0].chapter_files == [
+            (1, str(chapter_dir / "900001-c1.pdf")),
+            (2, str(chapter_dir / "900001-c2.pdf")),
+        ]
+
+        result = sync_scanned_to_db(manga_repo, entries, read_pages=True)
+        assert result.new_count == 1
+        assert result.scanned_files == 2
+
+        manga = manga_repo.get("900001")
+        assert manga is not None
+        assert manga.page_count == 3
+        files = sorted(manga.files, key=lambda f: f.chapter_index)
+        assert [f.chapter_index for f in files] == [1, 2]
+        assert files[0].page_count == 1
+        assert files[1].page_count == 2
+
+    def test_rescan_chapter_layout_is_unchanged(
+        self, tmp_path, manga_repo: MangaRepository
+    ) -> None:
+        """重复扫描未变化的章节布局应计为未变化，不重复登记。"""
+        chapter_dir = tmp_path / "900001"
+        chapter_dir.mkdir()
+        self._write_pdf(chapter_dir / "900001-c1.pdf", 1)
+        self._write_pdf(chapter_dir / "900001-c2.pdf", 2)
+
+        entries = scan_download_dir(str(tmp_path))
+        sync_scanned_to_db(manga_repo, entries, read_pages=True)
+        result = sync_scanned_to_db(manga_repo, entries, read_pages=True)
+
+        assert result.unchanged_count == 1
+        assert result.updated_count == 0
+        manga = manga_repo.get("900001")
+        assert manga is not None and len(manga.files) == 2
+
+    def test_mixed_layout_prefers_chapter_files(
+        self, tmp_path, manga_repo: MangaRepository
+    ) -> None:
+        """整本 PDF 与章节 PDF 混存时按章节文件登记并给出警告。"""
+        chapter_dir = tmp_path / "900001"
+        chapter_dir.mkdir()
+        self._write_pdf(chapter_dir / "900001-c1.pdf", 1)
+        self._write_pdf(tmp_path / "900001-旧整本(2章).pdf", 2)
+
+        entries = scan_download_dir(str(tmp_path))
+        result = sync_scanned_to_db(manga_repo, entries)
+
+        assert result.scanned_files == 2
+        manga = manga_repo.get("900001")
+        assert manga is not None
+        assert [f.chapter_index for f in manga.files] == [1]
+
+    def test_missing_chapter_dir_marks_manga_missing(
+        self, tmp_path, manga_repo: MangaRepository
+    ) -> None:
+        """章节子目录被删除后重扫应把漫画标记缺失。"""
+        chapter_dir = tmp_path / "900001"
+        chapter_dir.mkdir()
+        self._write_pdf(chapter_dir / "900001-c1.pdf", 1)
+
+        entries = scan_download_dir(str(tmp_path))
+        sync_scanned_to_db(manga_repo, entries, read_pages=True)
+        assert manga_repo.get("900001") is not None
+
+        # 目录被删除后重扫
+        for pdf in chapter_dir.iterdir():
+            pdf.unlink()
+        chapter_dir.rmdir()
+        entries = scan_download_dir(str(tmp_path))
+        result = sync_scanned_to_db(manga_repo, entries)
+
+        assert result.marked_missing_count == 1
+        manga = manga_repo.get("900001")
+        assert manga is not None and manga.status == "missing_file"

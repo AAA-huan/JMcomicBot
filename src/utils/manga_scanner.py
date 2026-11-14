@@ -7,7 +7,7 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import os
 import re
@@ -26,6 +26,8 @@ from .manga_enrichment import enrich_entries
 _NEW_FORMAT_PATTERN = re.compile(r"^(\d+)-(.+?)\((\d+)章\)\.pdf$", re.IGNORECASE)
 _ID_TITLE_FORMAT_PATTERN = re.compile(r"^(\d+)-(.+)\.pdf$", re.IGNORECASE)
 _OLD_FORMAT_PATTERN = re.compile(r"^(\d+)\.pdf$", re.IGNORECASE)
+# 章节化布局：downloads/{漫画ID}/{漫画ID}-c{章节序号}.pdf
+_CHAPTER_FILE_PATTERN = re.compile(r"^(\d+)-c(\d+)\.pdf$", re.IGNORECASE)
 
 # 扫描来源的路径标识：scan_record.path_label 只保存配置名称，绝不保存绝对路径
 DOWNLOAD_PATH_LABEL = "MANGA_DOWNLOAD_PATH"
@@ -41,6 +43,8 @@ class MangaScanEntry:  # pylint: disable=too-many-instance-attributes
     author: str = ""
     tags: str = ""
     files: List[str] = field(default_factory=list)
+    # 章节化布局文件：[(章节序号, 绝对路径), ...]，按章节序号升序
+    chapter_files: List[Tuple[int, str]] = field(default_factory=list)
     remote_metadata: Optional[Dict[str, Any]] = None
     enrich_error: Optional[str] = None
     chapter_errors: int = 0
@@ -113,12 +117,29 @@ def parse_pdf_filename(filename: str) -> Optional[MangaScanEntry]:
     return None
 
 
+def parse_chapter_filename(filename: str) -> Optional[Tuple[str, int]]:
+    """解析章节化布局的章节 PDF 文件名
+
+    Args:
+        filename: 文件名（{漫画ID}-c{章节序号}.pdf）
+
+    Returns:
+        Optional[Tuple[str, int]]: (漫画ID, 章节序号)，非章节文件名返回 None
+    """
+    match = _CHAPTER_FILE_PATTERN.match(os.path.basename(filename))
+    if match:
+        return match.group(1), int(match.group(2))
+    return None
+
+
 def scan_download_dir(download_path: str) -> List[MangaScanEntry]:
     """
     扫描下载目录内的漫画PDF文件并聚合为漫画条目列表
 
-    仅扫描下载目录顶层的 *.pdf 文件（最终PDF都在顶层），
-    同一漫画ID的多个PDF文件（旧版可能拆分章节）会聚合为一条记录。
+    扫描范围分两层：
+    - 顶层旧命名 PDF（整本合并文件，注册为 chapter_index=0）；
+    - 章节化布局 downloads/{漫画ID}/{漫画ID}-c{章节序号}.pdf，按文件名
+      解析漫画ID与章节序号并聚合为章节文件列表。
 
     Args:
         download_path: 下载目录路径
@@ -135,16 +156,41 @@ def scan_download_dir(download_path: str) -> List[MangaScanEntry]:
     manga_map: Dict[str, MangaScanEntry] = {}
     scanned_files_count = 0
 
-    for file_name in sorted(os.listdir(download_path)):
-        if not file_name.lower().endswith(".pdf"):
+    for item_name in sorted(os.listdir(download_path)):
+        item_path = os.path.join(download_path, item_name)
+
+        if os.path.isdir(item_path) and re.match(r"^\d+$", item_name):
+            # 章节化布局：downloads/{漫画ID}/{漫画ID}-c{章节序号}.pdf
+            for chapter_name in sorted(os.listdir(item_path)):
+                if not chapter_name.lower().endswith(".pdf"):
+                    continue
+                chapter_path = os.path.join(item_path, chapter_name)
+                if not os.path.isfile(chapter_path):
+                    continue
+                parsed = parse_chapter_filename(chapter_name)
+                if parsed is None:
+                    logger.warning(
+                        f"章节子目录内无法解析的PDF文件名，跳过: {chapter_path}"
+                    )
+                    continue
+                chapter_manga_id, chapter_index = parsed
+                scanned_files_count += 1
+                entry = manga_map.get(chapter_manga_id)
+                if entry is None:
+                    entry = MangaScanEntry(manga_id=chapter_manga_id, title="")
+                    manga_map[chapter_manga_id] = entry
+                entry.chapter_files.append((chapter_index, chapter_path))
             continue
 
-        file_path = os.path.join(download_path, file_name)
+        if not item_name.lower().endswith(".pdf"):
+            continue
+
+        file_path = os.path.join(download_path, item_name)
         if not os.path.isfile(file_path):
             continue
 
         scanned_files_count += 1
-        entry = parse_pdf_filename(file_name)
+        entry = parse_pdf_filename(item_name)
         if entry is None:
             continue
 
@@ -158,6 +204,10 @@ def scan_download_dir(download_path: str) -> List[MangaScanEntry]:
             manga_map[entry.manga_id] = entry
 
         manga_map[entry.manga_id].add_file(file_path)
+
+    # 章节文件按章节序号升序，保证注册顺序稳定
+    for entry in manga_map.values():
+        entry.chapter_files.sort(key=lambda pair: pair[0])
 
     entries = list(manga_map.values())
     entries.sort(key=lambda e: int(e.manga_id))
@@ -215,6 +265,12 @@ def sync_scanned_to_db(  # pylint: disable=too-many-locals, too-many-branches
             "error": entry.enrich_error,
         }
         result.details.append(detail)
+        # 章节化布局条目：逐章注册章节记录，不走整本单文件登记
+        if entry.chapter_files:
+            _sync_chapter_entry(
+                repo, entry, existing, detail, read_pages, dry_run, tag_repo, result
+            )
+            continue
         selected = _select_scan_file(repo, entry, detail["warnings"])
         if selected is None:
             result.skipped_count += 1
@@ -347,9 +403,172 @@ def sync_scanned_to_db(  # pylint: disable=too-many-locals, too-many-branches
     return result
 
 
+def _sync_chapter_entry(  # pylint: disable=too-many-locals, too-many-branches
+    repo: MangaRepository,
+    entry: MangaScanEntry,
+    existing: Optional[Any],
+    detail: Dict[str, Any],
+    read_pages: bool,
+    dry_run: bool,
+    tag_repo: Optional[Any],
+    result: ScanResult,
+) -> None:
+    """同步章节化布局条目：逐章注册章节记录，页数按章节汇总
+
+    章节 photo_id/chapter_title 由联网快照按位置匹配补全（快照章节已按
+    photo_index 排序，下载管线的章节序号即其位置）。整本 PDF 与章节 PDF
+    混存时以章节文件为准并给出警告。
+    """
+    if entry.files:
+        detail["warnings"].append(
+            "同时发现整本 PDF 与章节 PDF，按章节文件登记，整本文件未登记"
+        )
+    remote_chapters: List[Dict[str, Any]] = (
+        sorted(
+            entry.remote_metadata.get("chapters", []),
+            key=lambda chapter: chapter.get("index", 0),
+        )
+        if entry.remote_metadata
+        else []
+    )
+
+    scanned_chapters: List[Tuple[int, str, Optional[int]]] = []
+    for chapter_index, chapter_path in entry.chapter_files:
+        actual_pages: Optional[int] = None
+        if read_pages:
+            try:
+                actual_pages = _read_pdf_pages(chapter_path)
+            except (OSError, ValueError) as error:
+                result.page_read_failed += 1
+                detail["warnings"].append(f"章节 {chapter_index} 页数读取失败: {error}")
+        scanned_chapters.append((chapter_index, chapter_path, actual_pages))
+
+    total_pages = sum(pages or 0 for _index, _path, pages in scanned_chapters)
+    chapter_count = len(entry.chapter_files)
+    # 常规重扫不能用旧文件名覆盖已补全或手动修订的在线标题
+    if entry.remote_metadata is None and existing and existing.remote_metadata:
+        title = existing.title
+    else:
+        title = entry.title if entry.title else (existing.title if existing else "")
+    author = entry.author if entry.author else (existing.author if existing else "")
+    # 既有本地章节数不由文件名覆盖；无既有记录时以扫描到的章节数为准
+    keep_chapter_count = (
+        existing.chapter_count if existing and existing.chapter_count else chapter_count
+    )
+    old_page_count = existing.page_count if existing else 0
+    new_page_count = total_pages if read_pages else old_page_count
+
+    fields = {
+        "title": title,
+        "author": author,
+        "chapter_count": keep_chapter_count,
+        "page_count": new_page_count,
+        "status": "downloaded",
+    }
+    old_fields = (
+        {
+            "title": existing.title,
+            "author": existing.author,
+            "chapter_count": existing.chapter_count,
+            "page_count": existing.page_count,
+            "status": existing.status,
+        }
+        if existing
+        else {}
+    )
+    for key, value in fields.items():
+        if old_fields.get(key) != value:
+            detail["changes"].append(
+                {
+                    "field": key,
+                    "old": old_fields.get(key),
+                    "new": value,
+                    "source": "本地文件/既有记录",
+                }
+            )
+    if entry.remote_metadata is not None:
+        previous = (
+            existing.remote_metadata if existing and existing.remote_metadata else {}
+        )
+        for key, value in entry.remote_metadata.items():
+            if key != "fetched_at" and previous.get(key) != value:
+                detail["changes"].append(
+                    {
+                        "field": f"remote.{key}",
+                        "old": previous.get(key),
+                        "new": value,
+                        "source": "站点详情",
+                    }
+                )
+
+    # 章节记录与磁盘文件不一致（路径、页数或状态变化）时需要重新登记
+    registered = {
+        f.chapter_index: f
+        for f in (existing.files if existing else [])
+        if f.chapter_index > 0
+    }
+
+    def chapter_record_outdated(
+        record: Optional[Any], chapter_path: str, actual_pages: Optional[int]
+    ) -> bool:
+        """单章记录与磁盘文件是否不一致。"""
+        if record is None or repo.download_root is None:
+            return True
+        if (repo.download_root / record.relative_path).resolve() != Path(
+            chapter_path
+        ).resolve():
+            return True
+        return (
+            actual_pages is not None and record.page_count != actual_pages
+        ) or record.status != "ready"
+
+    chapters_changed = False
+    for chapter_index, chapter_path, actual_pages in scanned_chapters:
+        if chapter_record_outdated(
+            registered.get(chapter_index), chapter_path, actual_pages
+        ):
+            chapters_changed = True
+            break
+
+    if existing is None:
+        result.new_count += 1
+    elif detail["changes"] or chapters_changed:
+        result.updated_count += 1
+    else:
+        result.unchanged_count += 1
+    if dry_run:
+        return
+    if existing is None or detail["changes"] or chapters_changed:
+        repo.upsert(manga_id=entry.manga_id, **fields)
+        for chapter_index, chapter_path, actual_pages in scanned_chapters:
+            remote = (
+                remote_chapters[chapter_index - 1]
+                if chapter_index <= len(remote_chapters)
+                else None
+            )
+            repo.add_chapter_file(
+                manga_id=entry.manga_id,
+                chapter_index=chapter_index,
+                file_path=chapter_path,
+                page_count=actual_pages,
+                photo_id=str(remote["id"]) if remote else None,
+                chapter_title=(
+                    str(remote["title"]) if remote and remote.get("title") else None
+                ),
+            )
+    if entry.remote_metadata is not None:
+        repo.update_scan_metadata(entry.manga_id, entry.remote_metadata)
+    # 保留用户自建标签，仅添加在线标签
+    if tag_repo is not None and entry.tags:
+        for tag in entry.tags.split(","):
+            if tag.strip():
+                tag_repo.add_for_existing_manga(tag.strip(), entry.manga_id)
+    detail["file"] = f"{chapter_count} 个章节PDF"
+
+
 def _count_scan_files(entries: List[MangaScanEntry]) -> int:
-    """统计全部漫画条目的PDF文件总数"""
-    return sum(len(entry.files) for entry in entries)
+    """统计全部漫画条目的PDF文件总数（含章节文件）"""
+    return sum(len(entry.files) + len(entry.chapter_files) for entry in entries)
 
 
 def record_scan_result(

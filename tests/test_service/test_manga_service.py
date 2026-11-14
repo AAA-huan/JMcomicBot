@@ -370,3 +370,105 @@ def test_admin_favorite_checked_before_conflicts_or_disk(
     service.download_conflict_checker = unexpected
     service.send_conflict_checker = unexpected
     assert service.delete(["100"]).outcomes[0].error_code == "admin_favorite"
+
+
+def _write_pdf(path, pages: int) -> None:
+    """生成仅含空白页的最小合法 PDF。"""
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=72, height=72)
+    with open(path, "wb") as stream:
+        writer.write(stream)
+    writer.close()
+
+
+def test_resolve_send_files_whole_record(tmp_path, db_manager, manga_repo, tag_repo):
+    """整本记录直接发送原文件，不设置发送后清理。"""
+    _add_manga(manga_repo, tmp_path, "100")
+    service = _build_service(tmp_path, db_manager, manga_repo, tag_repo)
+
+    resolution = service.resolve_send_files("100")
+
+    assert resolution.file_paths == (tmp_path / "100-标题(1章).pdf",)
+    assert resolution.cleanup_after_send is False
+
+
+def test_resolve_send_files_chapter_layout_merges(
+    tmp_path, db_manager, manga_repo, tag_repo
+):
+    """章节化布局应把全部章节合并为 temp-merge 下的单个临时文件。"""
+    manga_repo.upsert(
+        manga_id="100",
+        title="章节漫画",
+        author="作者",
+        chapter_count=2,
+        page_count=3,
+    )
+    chapter_dir = tmp_path / "100"
+    chapter_dir.mkdir()
+    _write_pdf(chapter_dir / "100-c1.pdf", 1)
+    _write_pdf(chapter_dir / "100-c2.pdf", 2)
+    manga_repo.add_chapter_file("100", 1, str(chapter_dir / "100-c1.pdf"), 1)
+    manga_repo.add_chapter_file("100", 2, str(chapter_dir / "100-c2.pdf"), 2)
+    service = _build_service(tmp_path, db_manager, manga_repo, tag_repo)
+
+    resolution = service.resolve_send_files("100")
+
+    assert resolution.cleanup_after_send is True
+    assert len(resolution.file_paths) == 1
+    merged_path = resolution.file_paths[0]
+    assert merged_path.parent == tmp_path / "temp-merge"
+    assert merged_path.name == "100-章节漫画(2章).pdf"
+    # 合并产物页数应等于各章节页数之和
+    from pypdf import PdfReader
+
+    with open(merged_path, "rb") as stream:
+        assert len(PdfReader(stream).pages) == 3
+
+
+def test_resolve_send_files_missing_chapter_raises(
+    tmp_path, db_manager, manga_repo, tag_repo
+):
+    """章节 PDF 缺失时明确报错，不做静默跳过。"""
+    manga_repo.upsert(
+        manga_id="100",
+        title="章节漫画",
+        author="作者",
+        chapter_count=1,
+        page_count=1,
+    )
+    chapter_dir = tmp_path / "100"
+    chapter_dir.mkdir()
+    _write_pdf(chapter_dir / "100-c1.pdf", 1)
+    manga_repo.add_chapter_file("100", 1, str(chapter_dir / "100-c1.pdf"), 1)
+    (chapter_dir / "100-c1.pdf").unlink()
+    service = _build_service(tmp_path, db_manager, manga_repo, tag_repo)
+
+    with pytest.raises(Exception) as exc_info:
+        service.resolve_send_files("100")
+    assert getattr(exc_info.value, "error_code", "") == "FILE_MISSING"
+
+
+def test_resolve_send_files_without_file_raises(
+    tmp_path, db_manager, manga_repo, tag_repo
+):
+    """无就绪文件记录时明确报错。"""
+    _add_manga(manga_repo, tmp_path, "100", with_file=False)
+    service = _build_service(tmp_path, db_manager, manga_repo, tag_repo)
+
+    with pytest.raises(Exception) as exc_info:
+        service.resolve_send_files("100")
+    assert getattr(exc_info.value, "error_code", "") == "FILE_MISSING"
+
+
+def test_resolve_send_files_unknown_manga_raises(
+    tmp_path, db_manager, manga_repo, tag_repo
+):
+    """漫画记录不存在时返回 MANGA_NOT_FOUND。"""
+    service = _build_service(tmp_path, db_manager, manga_repo, tag_repo)
+
+    with pytest.raises(Exception) as exc_info:
+        service.resolve_send_files("999")
+    assert getattr(exc_info.value, "error_code", "") == "MANGA_NOT_FOUND"

@@ -52,6 +52,7 @@ const EMPTY_READER_SETTINGS: ReadingSettings = {
   reverse_click: false,
   dark_background: false,
   prefetch_pages: 1,
+  auto_next_chapter: true,
   updated_at: null,
 }
 const readerForm = ref<ReadingSettings>({ ...EMPTY_READER_SETTINGS })
@@ -70,7 +71,8 @@ const readerDirty = computed(() => {
     form.click_to_turn !== loaded.click_to_turn ||
     form.reverse_click !== loaded.reverse_click ||
     form.dark_background !== loaded.dark_background ||
-    form.prefetch_pages !== loaded.prefetch_pages
+    form.prefetch_pages !== loaded.prefetch_pages ||
+    form.auto_next_chapter !== loaded.auto_next_chapter
   )
 })
 
@@ -224,6 +226,7 @@ async function saveReader(): Promise<void> {
       reverse_click: form.reverse_click,
       dark_background: form.dark_background,
       prefetch_pages: form.prefetch_pages,
+      auto_next_chapter: form.auto_next_chapter,
     })
     readerForm.value = { ...updated }
     readerLoaded.value = { ...updated }
@@ -336,6 +339,16 @@ onMounted(() => {
           density="compact"
           hide-details
         />
+        <v-switch
+          v-model="readerForm.auto_next_chapter"
+          label="读完自动下一章"
+          color="primary"
+          density="compact"
+          hide-details
+        />
+        <p class="text-caption text-medium-emphasis mb-4">
+          多章节漫画读完当前章后再翻页即自动进入下一章；关闭后仅可通过工具栏切换。
+        </p>
         <v-select
           v-model="readerForm.prefetch_pages"
           :items="PREFETCH_OPTIONS"
