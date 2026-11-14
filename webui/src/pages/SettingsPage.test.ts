@@ -39,6 +39,7 @@ const DEFAULT_READER_SETTINGS: ReadingSettings = {
   reverse_click: false,
   dark_background: false,
   prefetch_pages: 1,
+  auto_next_chapter: true,
   updated_at: '2026-01-01T00:00:00Z',
 }
 
@@ -270,10 +271,10 @@ it('option.yml 保存失败显示错误信息', async () => {
   vi.unstubAllGlobals()
 })
 
-/** 阅读偏好卡片的四个开关，顺序与界面一致。 */
+/** 阅读偏好卡片的五个开关，顺序与界面一致。 */
 function readerSwitches(wrapper: ReturnType<typeof mount>) {
   const inputs = wrapper.findAll<HTMLInputElement>('input[type="checkbox"]')
-  expect(inputs).toHaveLength(4)
+  expect(inputs).toHaveLength(5)
   return inputs
 }
 
@@ -329,6 +330,7 @@ it('阅读偏好加载后仅在有改动时允许保存六项设置', async () =
     reverse_click: true,
     dark_background: true,
     prefetch_pages: 1,
+    auto_next_chapter: true,
   })
   expect(toastMessages().join('\n')).toContain('阅读偏好已保存')
   expect(toastMessages().join('\n')).toContain('无需重启')
@@ -370,6 +372,7 @@ it('预加载页数下拉提供 1-4 档，修改后标记脏并随保存提交',
     reverse_click: false,
     dark_background: false,
     prefetch_pages: 3,
+    auto_next_chapter: true,
   })
   expect(findEnabledButtonByText('保存阅读偏好')).toBeUndefined()
   wrapper.unmount()
@@ -410,6 +413,7 @@ it('关闭点击翻页时自动关闭反转并提交两项', async () => {
     reverse_click: false,
     dark_background: false,
     prefetch_pages: 1,
+    auto_next_chapter: true,
   })
   wrapper.unmount()
   vi.unstubAllGlobals()

@@ -25,6 +25,8 @@ _TASK_TYPES = {
     "verify",
     "blacklist",
     "send",
+    "split",
+    "check_update",
 }
 _TASK_SOURCES = {"qq", "web", "system"}
 _TASK_STATUSES = {
@@ -46,6 +48,7 @@ _TASK_STATUS_TRANSITIONS = {
     "interrupted": set(),
 }
 _TASK_EVENT_METADATA_KEYS = {
+    "checked_count",
     "cleaned_count",
     "corrupted_count",
     "delete_error_code",
@@ -54,6 +57,8 @@ _TASK_EVENT_METADATA_KEYS = {
     "delete_task_id",
     "duration_ms",
     "failed_count",
+    "skipped_count",
+    "succeeded_count",
     "file_count",
     "missing_count",
     "new_count",
@@ -61,7 +66,6 @@ _TASK_EVENT_METADATA_KEYS = {
     "previous_status",
     "reason",
     "retry_count",
-    "succeeded_count",
     "updated_count",
 }
 _TASK_SUMMARIES = {
@@ -74,6 +78,8 @@ _TASK_SUMMARIES = {
     "blacklist": "漫画黑名单",
     # 发送任务由 MessageManager 传入含文件名与目标的具体摘要，此处仅作缺省
     "send": "发送漫画文件",
+    "split": "旧库章节化拆分",
+    "check_update": "批量检查更新",
 }
 
 
@@ -158,6 +164,7 @@ class OperationTaskRepository(BaseRepository):
         requested_by: str = "",
         manga_id: Optional[str] = None,
         summary: Optional[str] = None,
+        detail: Optional[Dict[str, Any]] = None,
     ) -> OperationTask:
         """创建排队中的任务；summary 缺省按任务类型生成，传入则覆盖（如发送任务含文件名）。"""
         if task_type not in _TASK_TYPES:
@@ -183,11 +190,24 @@ class OperationTaskRepository(BaseRepository):
             manga_id=manga_id,
             requested_by=requested_by,
             summary=summary,
+            detail=detail,
             created_at=now,
             updated_at=now,
         )
         with self._get_session() as session:
             session.add(task)
+            session.commit()
+            session.refresh(task)
+            return task
+
+    def update_detail(self, task_id: str, detail: Dict[str, Any]) -> OperationTask:
+        """回写任务执行参数（如批量检查结果报告）；任务不存在时明确报错。"""
+        with self._get_session() as session:
+            task = session.get(OperationTask, task_id)
+            if task is None:
+                raise ValueError(f"任务不存在: {task_id}")
+            task.detail = detail
+            task.updated_at = utc_now()
             session.commit()
             session.refresh(task)
             return task

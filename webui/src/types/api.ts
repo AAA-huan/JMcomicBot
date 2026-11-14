@@ -14,6 +14,10 @@ export interface MangaFile {
   file_size_bytes: number
   page_count: number
   status: string
+  /** 章节序号：0 表示旧整本合并文件，章节从 1 开始。 */
+  chapter_index: number
+  chapter_title: string | null
+  photo_id: string | null
 }
 
 export interface Manga {
@@ -33,6 +37,9 @@ export interface Manga {
   files: MangaFile[]
   /** 详情接口返回：漫画所在的本地自定义文件夹 ID 列表。 */
   folder_ids?: number[]
+  /** 整本汇总进度：就绪章节数（整本记录计为 1）与已读完章节数。 */
+  ready_chapter_count?: number
+  chapters_read?: number
 }
 
 export interface Folder {
@@ -59,6 +66,18 @@ export interface OperationTask {
   started_at: string | null
   updated_at: string
   finished_at: string | null
+  /** 任务执行参数（如批量检查更新报告），无参数任务为 null。 */
+  detail?: {
+    manga_ids?: string[] | null
+    result?: {
+      manga_id: string
+      title: string
+      remote_count: number
+      local_count: number
+      missing_count: number
+      error: string | null
+    }[]
+  } | null
 }
 
 export interface QueueStatus {

@@ -41,6 +41,24 @@ def sanitize_filename(title: str, max_bytes: int = _FILENAME_BYTE_LIMIT) -> str:
     return sanitized
 
 
+def build_pdf_filename(manga_id: str, safe_title: str, chapter_count: int) -> str:
+    """
+    构造漫画合并 PDF 文件名（不含后缀），标题使用已清洗的安全标题，
+    规避文件名超长/非法字符问题
+
+    Args:
+        manga_id: 漫画ID
+        safe_title: 已清洗的安全标题（sanitize_filename 的返回值）
+        chapter_count: 章节数
+
+    Returns:
+        str: 规范合并 PDF 文件名，如 "350234-标题(3章)"
+    """
+    filename = f"{manga_id}-{safe_title}({chapter_count}章)"
+    # 大括号会干扰 jmcomic f-string 规则解析，替换为下划线
+    return filename.replace("{", "_").replace("}", "_")
+
+
 def parse_id_list(id_string: str) -> List[str]:
     """
     解析ID列表字符串，将逗号分隔的ID转换为列表
@@ -90,9 +108,20 @@ def cleanup_failed_downloads(download_path: str) -> int:
                 logger.info("清理中断下载遗留的临时目录: temp")
                 shutil.rmtree(item_path, ignore_errors=True)
                 cleaned_count += 1
+            elif item == "temp-merge":
+                # 发送用临时合并 PDF 可随时再生成，启动时整体清理残留文件
+                logger.info("清理中断发送遗留的临时合并目录: temp-merge")
+                shutil.rmtree(item_path, ignore_errors=True)
+                cleaned_count += 1
             elif re.match(r"^\d+", item):
-                pdf_file = os.path.join(download_path, f"{item}.pdf")
-                if not os.path.exists(pdf_file):
+                # 章节化布局下成功的下载以 downloads/{漫画ID}/ 目录存放章节 PDF；
+                # 仅当目录内完全没有 PDF 文件时才视为下载失败残留并清理
+                has_pdf = any(
+                    nested.endswith(".pdf")
+                    for _root, _dirs, files in os.walk(item_path)
+                    for nested in files
+                )
+                if not has_pdf:
                     logger.info(f"清理下载失败的漫画文件夹: {item}")
                     shutil.rmtree(item_path)
                     cleaned_count += 1

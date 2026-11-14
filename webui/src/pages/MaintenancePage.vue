@@ -5,13 +5,16 @@ import { errorMessage } from '@/api/client'
 import { useEventSubscription } from '@/api/eventStream'
 import {
   applyDataImport,
+  chapterizeLibrary,
   exportData,
   repairLibrary,
   scanLibrary,
   validateDataImport,
   verifyLibrary,
 } from '@/api/maintenance'
+import { getTask } from '@/api/tasks'
 import type { ImportPreview, RepairResult } from '@/api/maintenance'
+import type { BatchCheckReportItem } from '@/api/mangas'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import IdScrollWindow from '@/components/IdScrollWindow.vue'
 import { useToast } from '@/stores/toast'
@@ -63,6 +66,60 @@ async function runVerify(): Promise<void> {
     toast.error(errorMessage(err))
   } finally {
     verifyLoading.value = false
+  }
+}
+
+// 章节化拆分：后台任务逐本切分，完成后弹报告对话框
+const chapterizeInput = ref('')
+const chapterizeLoading = ref(false)
+const chapterizeDialog = ref(false)
+const chapterizeConfirm = ref(false)
+const chapterizeTaskId = ref<string | null>(null)
+const chapterizeReport = ref<BatchCheckReportItem[]>([])
+
+async function runChapterize(): Promise<void> {
+  if (chapterizeLoading.value) return
+  const ids = parseMangaIds(chapterizeInput.value)
+  if (ids.length > 100) {
+    toast.error('单次最多拆分 100 个漫画')
+    return
+  }
+  chapterizeLoading.value = true
+  try {
+    const result = await chapterizeLibrary(ids.length > 0 ? ids : null)
+    chapterizeTaskId.value = result.task_id
+    chapterizeConfirm.value = false
+    toast.success('章节化拆分任务已创建，可在任务页查看进度')
+  } catch (err) {
+    toast.error(errorMessage(err))
+    chapterizeConfirm.value = false
+  } finally {
+    chapterizeLoading.value = false
+  }
+}
+
+// 拆分任务成功后拉取报告并弹出结果滚动框
+useEventSubscription((event) => {
+  if (event.type !== 'task.updated') return
+  const task = event.data as OperationTask
+  if (
+    chapterizeTaskId.value === null ||
+    task.id !== chapterizeTaskId.value ||
+    task.status !== 'succeeded'
+  ) {
+    return
+  }
+  void openChapterizeReport(chapterizeTaskId.value)
+})
+
+async function openChapterizeReport(taskId: string): Promise<void> {
+  try {
+    const task = await getTask(taskId)
+    chapterizeReport.value = task.detail?.result ?? []
+    chapterizeDialog.value = true
+    chapterizeTaskId.value = null
+  } catch (err) {
+    toast.error(errorMessage(err))
   }
 }
 
@@ -286,6 +343,35 @@ async function confirmImport(): Promise<void> {
 
     <v-card class="mt-4 pa-4">
       <div class="d-flex align-center mb-2">
+        <v-icon class="mr-2">mdi-file-tree-outline</v-icon>
+        <span class="text-subtitle-2">章节化拆分</span>
+      </div>
+      <p class="text-body-2 text-medium-emphasis">
+        把旧版「一本一个合并 PDF」按远程章节页数切分为每章一个 PDF（拆分会删除原合并
+        PDF，旧整本阅读进度按章节重新开始）。页数校验失败的漫画保持整本原样并在报告中说明。
+      </p>
+      <v-textarea
+        v-model="chapterizeInput"
+        label="待拆分漫画 ID（留空 = 全部整本候选）"
+        rows="2"
+        placeholder="例如：900001, 900002"
+        :disabled="chapterizeLoading"
+      />
+      <v-btn
+        color="primary"
+        prepend-icon="mdi-file-split"
+        :loading="chapterizeLoading"
+        @click="chapterizeConfirm = true"
+      >
+        开始拆分
+      </v-btn>
+      <p class="text-caption text-medium-emphasis mt-2">
+        拆分以后台任务执行，完成后此处弹出逐本结果；也可在任务页查看进度。
+      </p>
+    </v-card>
+
+    <v-card class="mt-4 pa-4">
+      <div class="d-flex align-center mb-2">
         <v-icon class="mr-2">mdi-database-sync-outline</v-icon>
         <span class="text-subtitle-2">数据导出与导入</span>
       </div>
@@ -379,6 +465,16 @@ async function confirmImport(): Promise<void> {
     </v-card>
 
     <ConfirmDialog
+      v-model="chapterizeConfirm"
+      title="确认执行章节化拆分？"
+      text="拆分会把整本合并 PDF 按远程章节页数切分为每章一个 PDF，并删除原合并 PDF；旧整本阅读进度随记录删除，章节进度重新开始。页数校验失败的漫画保持整本原样。是否继续？"
+      confirm-text="确认拆分"
+      confirm-color="warning"
+      :loading="chapterizeLoading"
+      @confirm="runChapterize"
+    />
+
+    <ConfirmDialog
       v-model="repairDialog"
       title="确认修复资料库？"
       text="将文件已丢失的漫画标记为缺失，并删除无关联的孤儿标签。"
@@ -406,6 +502,50 @@ async function confirmImport(): Promise<void> {
         中的启动配置不会迁移。
       </p>
     </ConfirmDialog>
+
+    <v-dialog v-model="chapterizeDialog" max-width="640">
+      <v-card>
+        <v-card-title class="text-subtitle-1">章节化拆分结果</v-card-title>
+        <v-card-text>
+          <div
+            v-if="chapterizeReport.length === 0"
+            class="text-body-2 text-medium-emphasis"
+          >
+            没有可拆分的整本漫画。
+          </div>
+          <div
+            v-else
+            class="d-flex flex-column"
+            style="max-height: 380px; overflow-y: auto"
+          >
+            <div
+              v-for="item in chapterizeReport"
+              :key="item.manga_id"
+              class="d-flex align-center ga-2 py-1"
+            >
+              <span class="text-body-2">{{ item.title || item.manga_id }}</span>
+              <v-chip
+                size="x-small"
+                variant="tonal"
+                :color="item.error ? 'error' : 'success'"
+              >
+                {{ item.error ? '失败' : `已拆分 ${item.missing_count} 章` }}
+              </v-chip>
+              <span
+                v-if="item.error"
+                class="text-caption text-medium-emphasis text-wrap"
+              >
+                {{ item.error }}
+              </span>
+            </div>
+          </div>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="chapterizeDialog = false">关闭</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </div>
 </template>
 

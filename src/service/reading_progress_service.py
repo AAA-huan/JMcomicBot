@@ -5,7 +5,13 @@ from datetime import datetime
 from typing import List, Optional
 
 from src.database.models import ReadingProgress
-from src.database.repositories import MangaRepository, ReadingProgressRepository
+from src.database.repositories import (
+    AuditEventRepository,
+    MangaRepository,
+    ReadingProgressRepository,
+)
+
+from .operation_context import OperationContext
 
 
 class ReadingProgressFileNotFoundError(Exception):
@@ -33,9 +39,11 @@ class ReadingProgressService:
         self,
         progress_repo: ReadingProgressRepository,
         manga_repository: MangaRepository,
+        audit_repository: Optional[AuditEventRepository] = None,
     ) -> None:
         self.progress_repo = progress_repo
         self.manga_repository = manga_repository
+        self.audit_repository = audit_repository
 
     def get(self, manga_file_id: int) -> Optional[ReadingProgress]:
         """查询指定 PDF 的阅读进度记录。"""
@@ -102,6 +110,33 @@ class ReadingProgressService:
         if not self.manga_repository.update_page_count(manga_file_id, page_count):
             raise ReadingProgressFileNotFoundError(
                 f"PDF文件记录不存在: {manga_file_id}"
+            )
+
+    def reset(
+        self, manga_file_id: int, context: Optional[OperationContext] = None
+    ) -> None:
+        """删除阅读进度记录（标记未读）；文件不存在时明确报错。
+
+        Raises:
+            ReadingProgressFileNotFoundError: PDF 文件记录不存在
+        """
+        manga_file = self.manga_repository.get_file(manga_file_id)
+        if manga_file is None:
+            raise ReadingProgressFileNotFoundError(
+                f"PDF文件记录不存在: {manga_file_id}"
+            )
+        self.progress_repo.delete_for_file(manga_file_id)
+        if self.audit_repository is not None:
+            operation_context = context or OperationContext.system()
+            self.audit_repository.record(
+                event_type="reading.progress_reset",
+                source=operation_context.source,
+                result="succeeded",
+                actor_user_id=operation_context.actor_user_id,
+                actor_group_id=operation_context.actor_group_id,
+                client_ip=operation_context.client_ip,
+                target_type="manga_file",
+                target_id=str(manga_file_id),
             )
 
     def list_recent(self, limit: int = 20) -> List[ReadingProgress]:

@@ -1,11 +1,16 @@
 """应用服务层，协调文件系统、仓储和跨表业务流程。"""
 
+from src.service.chapterize_service import ChapterizeService
 from src.service.cleanup_service import CleanupService
 from src.service.contracts import DownloadNotifier, DownloadService, TaskService
 from src.service.data_migration_service import DataImportError, DataMigrationService
 from src.service.download_service import DownloadQueueService
 from src.service.manga_blacklist_service import MangaBlacklistService
 from src.service.manga_service import MangaFileDownloadError, MangaService
+from src.service.manga_update_service import (
+    MangaUpdateError,
+    MangaUpdateService,
+)
 from src.service.operation_context import OperationContext
 from src.service.operation_task_service import OperationTaskService
 from src.service.option_file_service import OptionFileService
@@ -45,6 +50,7 @@ __all__ = [
     "BlacklistOutcome",
     "CachedGroup",
     "CachedUser",
+    "ChapterizeService",
     "CleanupService",
     "DataExportResult",
     "DataImportError",
@@ -61,6 +67,8 @@ __all__ = [
     "MangaDeleteResult",
     "MangaFileDownloadError",
     "MangaService",
+    "MangaUpdateError",
+    "MangaUpdateService",
     "OperationContext",
     "OperationTaskService",
     "OptionFileService",

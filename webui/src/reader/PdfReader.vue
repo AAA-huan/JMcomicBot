@@ -16,7 +16,13 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Direct
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
 import { ApiError, errorMessage } from '@/api/client'
-import { fileDownloadUrl, getReadingProgress, updateFilePageCount } from '@/api/files'
+import {
+  fileDownloadUrl,
+  getChapterSequence,
+  getReadingProgress,
+  updateFilePageCount,
+  type ChapterSequence,
+} from '@/api/files'
 import { getReaderSettings, updateReaderSettings } from '@/api/reader'
 import type { ReadingProgress } from '@/types/api'
 import ReaderToolbar from './ReaderToolbar.vue'
@@ -54,7 +60,8 @@ import { useRenderWindow } from './useRenderWindow'
 const route = useRoute()
 const router = useRouter()
 
-const fileId = Number(route.params.fileId)
+// 章节切换通过路由参数变化驱动；fileId 需为响应式以驱动重新初始化
+const fileId = ref(Number(route.params.fileId))
 const from = typeof route.query.from === 'string' ? route.query.from : ''
 
 const { doc, load, destroy } = usePdfDocument()
@@ -72,7 +79,10 @@ const clickToTurn = ref(false)
 const reverseClick = ref(false)
 const dark = ref(false)
 const prefetchPages = ref(RENDER_WINDOW_RADIUS)
+const autoNextChapter = ref(true)
 const settingsError = ref('')
+// 跨章节导航序列：加载失败不阻塞阅读，仅禁用切章按钮
+const chapterSequence = ref<ChapterSequence | null>(null)
 const zoomMode = ref<ZoomMode>('fit-width')
 const customScale = ref(1)
 const fullscreen = ref(false)
@@ -91,7 +101,7 @@ const containerHeight = ref(0)
 const PAGE_PADDING = 16
 const FALLBACK_PAGE_SIZE: PageBaseSize = { width: 600, height: 800 }
 
-const downloadUrl = computed(() => fileDownloadUrl(fileId))
+const downloadUrl = computed(() => fileDownloadUrl(fileId.value))
 const horizontal = computed(() => isHorizontalScroll(mode.value))
 const mangaDirection = computed(() => mode.value === 'manga')
 
@@ -105,6 +115,7 @@ function applyReaderSettings(settings: ReadingSettings): void {
   reverseClick.value = settings.reverse_click
   dark.value = settings.dark_background
   prefetchPages.value = settings.prefetch_pages
+  autoNextChapter.value = settings.auto_next_chapter
 }
 
 /** 启动时加载后端设置；401 时返回 false，由调用方中止初始化。 */
@@ -217,6 +228,15 @@ function setPrefetchPages(value: number): void {
   void persistReaderSettings({ prefetch_pages: value }, () => {
     prefetchPages.value = previous
     alignCurrentPage()
+  })
+}
+
+function setAutoNextChapter(value: boolean): void {
+  if (autoNextChapter.value === value) return
+  const previous = autoNextChapter.value
+  autoNextChapter.value = value
+  void persistReaderSettings({ auto_next_chapter: value }, () => {
+    autoNextChapter.value = previous
   })
 }
 
@@ -392,7 +412,7 @@ function fillWindowPageSizes(pages: number[]): void {
   for (const page of pages) {
     if (baseSizes.value[page - 1] !== null || pendingPageSizes.has(page)) continue
     pendingPageSizes.add(page)
-    void loadPageImageSize(fileId, page)
+    void loadPageImageSize(fileId.value, page)
       .then((size) => {
         if (size) setBaseSize(page, size)
       })
@@ -597,8 +617,89 @@ function goToPage(target: number): void {
 }
 
 function goRelative(delta: number): void {
-  goToPage(pageNumber.value + delta)
+  const target = pageNumber.value + delta
+  if (target > pageCount.value) {
+    // 已读到最后一页后的下一次翻页 → 自动进入下一章（开关开启且有下一章时）
+    if (delta === 1 && autoNextChapter.value && hasNextChapter.value) {
+      goToNextChapter()
+    }
+    return
+  }
+  goToPage(target)
 }
+
+// ---------- 跨章节导航 ----------
+
+/** 是否存在上一章/下一章；序列未加载或仅一章时为 null（隐藏按钮）。 */
+const chapterNav = computed(() => {
+  const sequence = chapterSequence.value
+  if (!sequence || sequence.chapters.length <= 1) return null
+  return {
+    hasPrev: sequence.current_index > 0,
+    hasNext: sequence.current_index < sequence.chapters.length - 1,
+  }
+})
+
+const hasPrevChapter = computed(() => chapterNav.value?.hasPrev ?? false)
+const hasNextChapter = computed(() => chapterNav.value?.hasNext ?? false)
+
+/** 打开阅读器时后台拉取章节序列；失败禁用切章按钮但不阻塞阅读。 */
+async function loadChapterSequence(): Promise<void> {
+  chapterSequence.value = null
+  try {
+    chapterSequence.value = await getChapterSequence(fileId.value)
+  } catch (sequenceError) {
+    // 切章属增强功能：主路径仍单章阅读，失败记录告警即可
+    console.warn('章节序列加载失败，跨章节导航不可用', sequenceError)
+  }
+}
+
+/** 切章：替换路由 fileId 参数（保留 from），由参数监听重新初始化阅读器。 */
+function navigateToChapter(targetFileId: number): void {
+  if (targetFileId === fileId.value) return
+  void router.replace({
+    name: 'reader',
+    params: { fileId: String(targetFileId) },
+    query: route.query,
+  })
+}
+
+function goToPrevChapter(): void {
+  const sequence = chapterSequence.value
+  if (!sequence || sequence.current_index <= 0) return
+  const target = sequence.chapters[sequence.current_index - 1]
+  navigateToChapter(target.file_id)
+}
+
+function goToNextChapter(): void {
+  const sequence = chapterSequence.value
+  if (!sequence || sequence.current_index >= sequence.chapters.length - 1) return
+  const target = sequence.chapters[sequence.current_index + 1]
+  navigateToChapter(target.file_id)
+}
+
+/** 路由 fileId 参数变化时完整重新初始化（清理旧文档与进度同步）。 */
+async function reinitializeForChapter(): Promise<void> {
+  progressSync?.dispose()
+  progressSync = null
+  releaseAll()
+  cancelHorizontalSnap()
+  loadedPages.value = new Set()
+  pendingPageSizes.clear()
+  await initialize()
+  void loadChapterSequence()
+}
+
+// 跨章节导航：路由参数变化驱动阅读器重新初始化
+watch(
+  () => route.params.fileId,
+  (value) => {
+    const next = Number(value)
+    if (Number.isNaN(next) || next === fileId.value) return
+    fileId.value = next
+    void reinitializeForChapter()
+  },
+)
 
 function setZoomMode(value: ZoomMode): void {
   zoomMode.value = value
@@ -626,11 +727,38 @@ function onWheel(event: WheelEvent): void {
     goRelative(event.deltaY > 0 ? 1 : -1)
     return
   }
-  if (!horizontal.value) return
   const container = scrollElement
   if (!container || event.deltaY === 0) return
+  if (!horizontal.value) {
+    // 垂直连排交给原生滚动；已滚到底后继续下滚 → 自动进入下一章
+    if (
+      event.deltaY > 0 &&
+      container.scrollTop + container.clientHeight >= container.scrollHeight - 2 &&
+      autoNextChapter.value &&
+      hasNextChapter.value
+    ) {
+      goToNextChapter()
+    }
+    return
+  }
   event.preventDefault()
+  // 横排滚到正向尽头后继续滚动 → 自动进入下一章（日漫横排方向相反）
+  if (
+    event.deltaY > 0 &&
+    atHorizontalEnd(container) &&
+    autoNextChapter.value &&
+    hasNextChapter.value
+  ) {
+    goToNextChapter()
+    return
+  }
   container.scrollLeft += event.deltaY
+}
+
+/** 横排是否已滚动到正向尽头（日漫横排的正向是 scrollLeft 减小）。 */
+function atHorizontalEnd(container: HTMLElement): boolean {
+  if (mangaDirection.value) return container.scrollLeft <= 1
+  return container.scrollLeft + container.clientWidth >= container.scrollWidth - 2
 }
 
 let touchStart: { x: number; y: number } | null = null
@@ -733,7 +861,7 @@ function retryProgress(): void {
 /** 读取服务端进度；401 跳转登录，其他失败明确标记但不阻塞阅读。 */
 async function fetchProgress(): Promise<ReadingProgress | null> {
   try {
-    const progress = await getReadingProgress(fileId)
+    const progress = await getReadingProgress(fileId.value)
     progressLoadFailed.value = false
     return progress
   } catch (progressError) {
@@ -769,7 +897,7 @@ async function reloadProgress(): Promise<void> {
 async function syncPageCount(): Promise<void> {
   pageCountSyncError.value = ''
   try {
-    await updateFilePageCount(fileId, pageCount.value)
+    await updateFilePageCount(fileId.value, pageCount.value)
   } catch (syncError) {
     pageCountSyncError.value = errorMessage(syncError)
   }
@@ -797,7 +925,7 @@ async function loadBaseSizes(totalPages: number): Promise<PageBaseSize[]> {
 function startProgressSync(): void {
   // 进度服务在恢复页码之后创建：首次恢复不触发写回
   progressSync = createProgressSync({
-    fileId,
+    fileId: fileId.value,
     getPage: () => pageNumber.value,
     getPageCount: () => pageCount.value,
     onStateChange: (state) => {
@@ -835,7 +963,7 @@ async function initializeImageMode(
 /** PDF.js 回退路径：非图片型 PDF 保留原有 Canvas 渲染与全量尺寸读取。 */
 async function initializePdfMode(progress: ReadingProgress | null): Promise<void> {
   imageMode.value = false
-  const loadError = await load(fileId)
+  const loadError = await load(fileId.value)
   if (loadError) {
     loading.value = false
     if (loadError.type === 'auth') {
@@ -894,7 +1022,7 @@ async function initialize(): Promise<void> {
   // 首次尺寸请求即探测：200 进入图片型路径，404/415 回退 PDF.js
   const probePage = progress?.page_number ?? 1
   try {
-    const probe = await probePageImage(fileId, probePage)
+    const probe = await probePageImage(fileId.value, probePage)
     if (probe.kind === 'image' && progress && progress.page_count > 0) {
       await initializeImageMode(progress, probe.size)
       return
@@ -940,6 +1068,8 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   document.addEventListener('fullscreenchange', onFullscreenChange)
   void initialize()
+  // 章节序列与主加载并行，失败仅禁用切章按钮
+  void loadChapterSequence()
 })
 </script>
 
@@ -979,6 +1109,9 @@ onMounted(() => {
       :progress-load-failed="progressLoadFailed"
       :disabled="loading || error !== null"
       :menu-attach="readerRoot ?? undefined"
+      :has-prev-chapter="chapterNav ? hasPrevChapter : undefined"
+      :has-next-chapter="chapterNav ? hasNextChapter : undefined"
+      :auto-next-chapter="autoNextChapter"
       @back="goBack"
       @go="goToPage"
       @update:mode="setMode"
@@ -986,12 +1119,15 @@ onMounted(() => {
       @update:click-to-turn="setClickToTurn"
       @update:reverse-click="setReverseClick"
       @update:prefetch-pages="setPrefetchPages"
+      @update:auto-next-chapter="setAutoNextChapter"
       @update:zoom-mode="setZoomMode"
       @zoom-percent="setZoomPercent"
       @update:dark="setDark"
       @toggle-fullscreen="toggleFullscreen"
       @retry-progress="retryProgress"
       @reload-progress="reloadProgress"
+      @prev-chapter="goToPrevChapter"
+      @next-chapter="goToNextChapter"
     />
 
     <div v-if="error" class="reader-status">

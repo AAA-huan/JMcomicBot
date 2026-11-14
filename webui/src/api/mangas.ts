@@ -132,3 +132,78 @@ export function listBlacklisted(
     query: { ...query },
   })
 }
+
+/** 远程章节快照中的单个章节，downloaded 表示本地已有同 photo_id 章节。 */
+export interface RemoteChapter {
+  photo_id: string
+  index: number
+  title: string
+  downloaded: boolean
+}
+
+/** 检查更新结果：远程/本地章数与缺失清单。 */
+export interface UpdateCheckResult {
+  manga_id: string
+  title: string
+  remote_chapters: RemoteChapter[]
+  missing_chapters: RemoteChapter[]
+  local_count: number
+  remote_count: number
+  /** 旧整本记录无法按章节比对，缺失清单为远程全部章节。 */
+  cannot_compare: boolean
+}
+
+/** 检查单本漫画的远程章节更新。 */
+export function checkMangaUpdate(mangaId: string): Promise<UpdateCheckResult> {
+  return apiRequest<UpdateCheckResult>(
+    `/mangas/${encodeURIComponent(mangaId)}/check-update`,
+    { method: 'POST' },
+  )
+}
+
+/** 同步更新：把远程缺失章节加入下载队列（只下载缺失章节）。 */
+export function syncMangaUpdate(
+  mangaId: string,
+): Promise<{ task_id: string; status: string }> {
+  return apiRequest<{ task_id: string; status: string }>(
+    `/mangas/${encodeURIComponent(mangaId)}/sync-update`,
+    { method: 'POST' },
+  )
+}
+
+/** 批量检查更新报告的单本结果。 */
+export interface BatchCheckReportItem {
+  manga_id: string
+  title: string
+  remote_count: number
+  local_count: number
+  missing_count: number
+  error: string | null
+}
+
+/** 批量检查更新创建的后台任务。 */
+export function batchCheckUpdates(
+  mangaIds?: string[],
+): Promise<{ task_id: string; status: string }> {
+  return apiRequest<{ task_id: string; status: string }>(
+    '/mangas/check-updates',
+    { method: 'POST', body: { manga_ids: mangaIds ?? null } },
+  )
+}
+
+/** 批量同步更新：对确认缺失的漫画逐本发起同步，单本失败不中断。 */
+export interface BatchSyncUpdateItem {
+  manga_id: string
+  task_id: string | null
+  status: string
+  error: string | null
+}
+
+export function batchSyncUpdates(
+  mangaIds: string[],
+): Promise<{ items: BatchSyncUpdateItem[] }> {
+  return apiRequest<{ items: BatchSyncUpdateItem[] }>('/mangas/sync-updates', {
+    method: 'POST',
+    body: { manga_ids: mangaIds },
+  })
+}

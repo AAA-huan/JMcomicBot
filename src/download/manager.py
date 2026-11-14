@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import os
 import queue
@@ -22,12 +22,14 @@ from src.database.repositories import (
 from src.service import OperationContext, SettingsService, TaskService
 from src.service.contracts import DownloadNotifier
 from src.service.manga_service import ADMIN_FAVORITE_DELETE_MESSAGE
+from src.service.manga_update_service import compute_missing_chapters
 from src.service.results import (
     DownloadRecoveryResult,
     DownloadRequestItem,
     TaskResult,
 )
-from src.utils.helpers import sanitize_filename
+from src.utils.helpers import build_pdf_filename, sanitize_filename
+from src.utils.pdf_merge import merge_chapter_pdfs, read_pdf_page_count
 
 from .progress import DownloadProgressTracker, WebProgressDownloader
 
@@ -71,61 +73,105 @@ class DownloadQueueItem:
     context: OperationContext
     operation_task_id: Optional[str]
     notifier: Optional[DownloadNotifier]
+    # 下载模式：album 整本下载；sync_missing 只补远程新增的缺失章节
+    mode: str = "album"
 
 
-def build_pdf_filename(manga_id: str, safe_title: str, chapter_count: int) -> str:
-    """构造漫画 PDF 文件名（不含后缀），标题使用已清洗的安全标题，规避文件名超长/非法字符问题"""
-    filename = f"{manga_id}-{safe_title}({chapter_count}章)"
-    # 大括号会干扰 jmcomic f-string 规则解析，替换为下划线
-    return filename.replace("{", "_").replace("}", "_")
-
-
-def build_pdf_plugin_config(
-    manga_id: str, safe_title: str, chapter_count: int, pdf_dir: str
+def build_chapter_pdf_plugin_config(
+    pdf_dir: str, user_kwargs: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """构造 img2pdf 插件的 YAML 风格配置，供代码注入 option.plugins 使用"""
-    return {
-        "plugin": "img2pdf",
-        "kwargs": {
-            "pdf_dir": pdf_dir,
-            "filename_rule": build_pdf_filename(manga_id, safe_title, chapter_count),
-            "delete_original_file": True,
-        },
+    """构造 after_photo 章节级 img2pdf 插件的 YAML 风格配置
+
+    filename_rule 固定为 Pid，产出 {photo_id}.pdf，可在下载完成后唯一
+    映射回章节并重命名为规范名；用户配置的 delete_original_file 等其余
+    kwargs 予以保留，未配置时默认删除原图。
+
+    Args:
+        pdf_dir: 章节 PDF 输出目录（downloads/{manga_id}）
+        user_kwargs: 用户 option.yml 中已有的 img2pdf kwargs（剔除代码强制项）
+
+    Returns:
+        Dict[str, Any]: 插件配置字典
+    """
+    kwargs = {
+        "delete_original_file": True,
+        **user_kwargs,
+        "pdf_dir": pdf_dir,
+        "filename_rule": "Pid",
     }
+    return {"plugin": "img2pdf", "kwargs": kwargs}
 
 
-def inject_img2pdf_plugin(
-    option: Any, manga_id: str, safe_title: str, chapter_count: int, pdf_dir: str
-) -> None:
-    """向 jmcomic option 注入或覆盖 img2pdf 插件配置
+def inject_chapter_pdf_plugin(option: Any, chapter_pdf_dir: str) -> None:
+    """向 jmcomic option 注入章节级 img2pdf 插件配置（after_photo 阶段）
 
-    无论用户是否已在 option.yml 自定义 img2pdf 插件，filename_rule 与 pdf_dir
-    始终由代码覆盖，确保 PDF 文件名使用真实章节数、输出到 pdf_dir 指定目录；
-    用户配置的 delete_original_file 等其余 kwargs 予以保留。
+    每章下载完成后立即把该章图片合并为独立 PDF；不再使用 after_album
+    整本合并。filename_rule 与 pdf_dir 始终由代码覆盖，用户在 option.yml
+    自定义的 delete_original_file 等其余 kwargs 予以保留。
+
+    用户 option.yml 中遗留的 after_album img2pdf 整本合并配置会被移除，
+    避免与章节化产物重复生成。
 
     Args:
         option: jmcomic 配置对象，其 plugins 会被就地修改
-        manga_id: 漫画ID
-        safe_title: 已清洗的安全标题
-        chapter_count: 真实章节数（来自 episode_list 长度）
-        pdf_dir: PDF 输出目录，始终覆盖为用户配置的下载目录
+        chapter_pdf_dir: 章节 PDF 输出目录，始终覆盖为 downloads/{manga_id}
     """
-    pdf_filename_rule = build_pdf_filename(manga_id, safe_title, chapter_count)
+    after_photo = option.plugins.get("after_photo") or []
     after_album = option.plugins.get("after_album") or []
-    img2pdf_plugin = next(
-        (p for p in after_album if p.get("plugin") == "img2pdf"), None
-    )
-    if img2pdf_plugin is None:
-        option.plugins["after_album"] = after_album + [
-            build_pdf_plugin_config(manga_id, safe_title, chapter_count, pdf_dir)
-        ]
-    else:
-        # 尊重用户对 delete_original_file 等的配置，但强制覆盖文件名规则与输出目录
-        img2pdf_plugin["kwargs"] = {
-            **img2pdf_plugin.get("kwargs", {}),
-            "pdf_dir": pdf_dir,
-            "filename_rule": pdf_filename_rule,
-        }
+    # 用户配置优先取 after_photo 中的 img2pdf；旧式 after_album 配置仅用于
+    # 继承用户意图（如 delete_original_file: false），随后从钩子中移除
+    existing = next((p for p in after_photo if p.get("plugin") == "img2pdf"), None)
+    legacy = next((p for p in after_album if p.get("plugin") == "img2pdf"), None)
+    source = existing if existing is not None else legacy
+    user_kwargs = {
+        key: value
+        for key, value in (source.get("kwargs", {}) if source else {}).items()
+        if key not in ("pdf_dir", "filename_rule")
+    }
+    option.plugins["after_photo"] = [
+        p for p in after_photo if p.get("plugin") != "img2pdf"
+    ] + [build_chapter_pdf_plugin_config(chapter_pdf_dir, user_kwargs)]
+    # 移除旧的整本合并配置，章节化布局下不再需要
+    option.plugins["after_album"] = [
+        p for p in after_album if p.get("plugin") != "img2pdf"
+    ]
+
+
+def collect_chapter_pdfs(
+    chapter_pdf_dir: str, manga_id: str, episode_list: List[Any]
+) -> List[Tuple[str, int]]:
+    """把 img2pdf 产物 {photo_id}.pdf 重命名为规范章节名并读取实际页数
+
+    episode_list 已按 photo_index 排序，章节序号取排序后的 1 起始位置；
+    规范名 {manga_id}-c{章节序号}.pdf 与扫描器、导出、发送逻辑共用。
+    某章节产物缺失时直接抛错，不做静默跳过。
+
+    Args:
+        chapter_pdf_dir: 章节 PDF 输出目录（downloads/{manga_id}）
+        manga_id: 漫画ID
+        episode_list: album.episode_list，[(photo_id, photo_index, photo_title), ...]
+
+    Returns:
+        List[Tuple[str, int]]: [(章节 PDF 路径, 页数), ...]，按章节序号升序
+
+    Raises:
+        RuntimeError: 某章节的 PDF 产物缺失
+    """
+    chapter_files: List[Tuple[str, int]] = []
+    for position, (photo_id, _photo_index, _photo_title) in enumerate(
+        episode_list, start=1
+    ):
+        source_path = Path(chapter_pdf_dir) / f"{photo_id}.pdf"
+        target_path = Path(chapter_pdf_dir) / f"{manga_id}-c{position}.pdf"
+        if not source_path.is_file():
+            raise RuntimeError(
+                f"漫画 {manga_id} 第 {position} 章的 PDF 产物缺失: "
+                f"{source_path.name}"
+            )
+        if source_path != target_path:
+            os.replace(source_path, target_path)
+        chapter_files.append((str(target_path), read_pdf_page_count(target_path)))
+    return chapter_files
 
 
 def build_progress_plugin_config(log_file: str) -> Dict[str, Any]:
@@ -351,6 +397,32 @@ class DownloadManager:
         self.logger.info("下载队列线程已停止")
         return True
 
+    def _merge_chapters_for_send(
+        self, manga_id: str, safe_title: str, chapter_files: List[Tuple[str, int]]
+    ) -> str:
+        """把章节 PDF 顺序合并为 QQ 发送用的临时合并文件
+
+        输出到 downloads/temp-merge/{规范合并名}.pdf，命名与旧整本 PDF 一致，
+        QQ 用户无感知；文件在发送后由延迟删除或发送队列收尾清理。
+
+        Args:
+            manga_id: 漫画ID
+            safe_title: 已清洗的安全标题
+            chapter_files: [(章节 PDF 路径, 页数), ...]，按章节序号升序
+
+        Returns:
+            str: 临时合并 PDF 的绝对路径
+        """
+        download_path = str(self.config["MANGA_DOWNLOAD_PATH"])
+        merged_dir = Path(download_path) / "temp-merge"
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        merged_path = (
+            merged_dir
+            / f"{build_pdf_filename(manga_id, safe_title, len(chapter_files))}.pdf"
+        )
+        merge_chapter_pdfs([Path(path) for path, _pages in chapter_files], merged_path)
+        return str(merged_path)
+
     def _is_admin_favorite_file(self, file_path: str) -> bool:
         """清理前读取最新收藏状态，管理员在延迟期间收藏也会受到保护。"""
         if self.favorite_repository is None:
@@ -366,8 +438,14 @@ class DownloadManager:
         """
         清理下载文件夹中的未受管理员收藏保护的 PDF 文件
         仅在低占用模式下启动时调用
+
+        章节化布局下 PDF 存放在 downloads/{manga_id}/ 子目录中，
+        因此递归遍历全部子目录；temp 与 temp-merge 是下载/发送的临时
+        目录，不参与启动清理（temp 由失败清理逻辑整体删除）。
         """
         download_path = str(self.config["MANGA_DOWNLOAD_PATH"])
+        # 启动清理跳过的临时目录名（相对下载根目录的一层子目录）
+        skipped_dirs = {"temp", "temp-merge"}
 
         if not os.path.exists(download_path):
             self.logger.info(f"下载目录不存在，跳过清空: {download_path}")
@@ -375,15 +453,20 @@ class DownloadManager:
 
         deleted_count = 0
         try:
-            for file_name in os.listdir(download_path):
-                if file_name.endswith(".pdf"):
-                    file_path = os.path.join(download_path, file_name)
-                    if self._is_admin_favorite_file(file_path):
-                        self.logger.info(f"{file_name} {ADMIN_FAVORITE_DELETE_MESSAGE}")
-                        continue
-                    os.remove(file_path)
-                    self.logger.info(f"已删除PDF文件: {file_name}")
-                    deleted_count += 1
+            for root, dir_names, file_names in os.walk(download_path):
+                # temp/temp-merge 整目录跳过，os.walk 剪枝后不再深入
+                dir_names[:] = [d for d in dir_names if d not in skipped_dirs]
+                for file_name in file_names:
+                    if file_name.endswith(".pdf"):
+                        file_path = os.path.join(root, file_name)
+                        if self._is_admin_favorite_file(file_path):
+                            self.logger.info(
+                                f"{file_name} {ADMIN_FAVORITE_DELETE_MESSAGE}"
+                            )
+                            continue
+                        os.remove(file_path)
+                        self.logger.info(f"已删除PDF文件: {file_path}")
+                        deleted_count += 1
 
             self.logger.info(f"低占用模式：已清理 {deleted_count} 个PDF文件")
         except Exception as e:  # pylint: disable=broad-exception-caught
@@ -456,7 +539,8 @@ class DownloadManager:
     def _process_download_task(self, item: DownloadQueueItem) -> None:
         """
         处理队列中的下载任务
-        通过 jmcomic 原生 download_album 整本下载，并注入 img2pdf 插件在下载完成后自动合并为单个 PDF。
+        通过 jmcomic 原生 download_album 整本下载，并注入章节级 img2pdf 插件
+        在每章下载完成后生成该章 PDF，下载完成把章节文件逐章入库。
         """
         manga_id = item.manga_id
         operation_task_id = item.operation_task_id
@@ -498,15 +582,17 @@ class DownloadManager:
             chapter_count = len(episode_list)
 
             # 配置下载目录规则：临时目录下按 漫画ID/章节序号 组织图片目录，
-            # 供 img2pdf 插件在 after_album 阶段逐章收集图片合并为单个 PDF
+            # 供 img2pdf 插件在 after_photo 阶段逐章收集图片合并为章节 PDF
             safe_title = sanitize_filename(album_name)
             option.dir_rule = DirRule("Bd/{Aid}/{Pindex}", base_dir=temp_download_dir)
 
-            # 注入 img2pdf 插件：filename_rule 与 pdf_dir 始终由代码覆盖，
-            # 确保 PDF 文件名使用真实章节数、输出到 MANGA_DOWNLOAD_PATH 指定目录
-            inject_img2pdf_plugin(
-                option, manga_id, safe_title, chapter_count, download_path
-            )
+            # 章节 PDF 输出目录：downloads/{manga_id}/，一章一个 PDF
+            chapter_pdf_dir = os.path.join(download_path, manga_id)
+            os.makedirs(chapter_pdf_dir, exist_ok=True)
+
+            # 注入章节级 img2pdf 插件：每章下载完成即生成该章 PDF（{photo_id}.pdf），
+            # filename_rule 与 pdf_dir 始终由代码覆盖
+            inject_chapter_pdf_plugin(option, chapter_pdf_dir)
 
             after_init = option.plugins.get("after_init") or []
             if not any(p.get("plugin") == "download_progress" for p in after_init):
@@ -521,11 +607,23 @@ class DownloadManager:
             # 用子类替换全局下载器，才能同时保留终端进度与 WebUI 事件
             self._start_progress_tracking(manga_id, operation_task_id)
 
-            # 整本下载，完成后自动触发 img2pdf 插件合并 PDF（含删除原图）
+            # 同步更新模式：只补缺失章节，不重下整本
+            if item.mode == "sync_missing":
+                self._process_sync_missing_download(
+                    option,
+                    manga_id,
+                    episode_list,
+                    chapter_pdf_dir,
+                    operation_task_id,
+                    operation_context,
+                )
+                return
+
+            # 整本下载，每章完成后由 after_photo 插件生成该章 PDF（含删除原图）
             result = jmcomic.download_album(manga_id, option=option)
             if isinstance(result, set):
                 raise RuntimeError(f"漫画 {manga_id} 批量下载返回了集合，不符合预期")
-            # after_album 已推送 finished；此处兜底防止自定义下载器未触发
+            # after_photo 已推送 finished；此处兜底防止自定义下载器未触发
             self._finish_progress()
 
             if self._stop_event.is_set():
@@ -534,85 +632,47 @@ class DownloadManager:
                 )
                 return
 
-            # 从下载清单获取实际生成的 PDF 路径与实际成功下载的图片数
-            pdf_paths = result.manifest.get_export_filepath_list("pdf")
-            if not pdf_paths:
-                raise RuntimeError(f"漫画 {manga_id} 下载完成但未生成PDF文件")
-            pdf_path = pdf_paths[0]
-            total_pages = len(result.manifest.image_filepath_list)
+            # 依据 episode_list 把 {photo_id}.pdf 重命名为规范章节名并读取页数；
+            # 缺少任一章节产物都视为下载失败，直接暴露错误
+            chapter_files = collect_chapter_pdfs(
+                chapter_pdf_dir, manga_id, episode_list
+            )
+            total_pages = sum(page_count for _path, page_count in chapter_files)
 
-            # 持久化漫画元数据：首次下载时写入漫画记录与 PDF 文件记录
-            if self.manga_repo is not None:
-                try:
-                    self.manga_repo.upsert(
-                        manga_id=manga_id,
-                        title=album_name,
-                        author=album_author,
-                        chapter_count=chapter_count,
-                        page_count=total_pages,
-                        refresh_downloaded_at=True,
-                    )
-                    self.manga_repo.add_file(
-                        manga_id=manga_id,
-                        file_path=pdf_path,
-                        page_count=total_pages,
-                    )
-                except Exception as e:  # pylint: disable=broad-exception-caught
-                    self.logger.error(f"持久化漫画元数据失败: {e}")
-            if self.tag_repo is not None:
-                try:
-                    self._sync_tags_to_db(manga_id, album_tags)
-                except Exception as e:  # pylint: disable=broad-exception-caught
-                    self.logger.error(f"同步漫画标签失败: {e}")
-            if self.task_log_repo is not None and item.context.source == "qq":
-                # TaskLog 只保留 QQ 来源的历史记录，Web 来源以操作任务与审计为准
-                try:
-                    self.task_log_repo.add(
-                        task_type="download",
-                        status="success",
-                        manga_id=manga_id,
-                        user_id=item.context.actor_user_id or "",
-                        group_id=item.context.actor_group_id or "",
-                        private=item.context.actor_group_id is None,
-                        message=f"标题: {album_name}, 共{total_pages}页",
-                    )
-                except Exception as e:  # pylint: disable=broad-exception-caught
-                    self.logger.error(f"记录下载任务日志失败: {e}")
+            # 持久化下载结果：漫画记录、章节文件记录、标签与任务日志
+            self._persist_download_results(
+                item,
+                manga_id,
+                album_name,
+                album_author,
+                album_tags,
+                episode_list,
+                chapter_files,
+                total_pages,
+            )
 
             # 生成响应消息；通知器为空表示 Web/系统来源，只记录状态不发送 QQ 消息
             chapter_info = f"（{chapter_count} 个章节）" if chapter_count > 1 else ""
+            chapter_summary = (
+                f"成功生成 {len(chapter_files)} 个章节PDF（共{total_pages}页）"
+            )
             # 低内存模式：QQ 有文件发送器或 Web 静默来源都按模式延迟删除文件
             low_memory_delivery = item.notifier is None or self.file_sender is not None
             if self.low_memory_mode and low_memory_delivery:
-                delete_delay = self.low_memory_delete_delay
-                response = (
-                    f"✅ദ്ദി˶>ω<)✧ "
-                    f"漫画ID {manga_id}{chapter_info} 下载完成！\n\n"
-                    f"成功生成PDF文件（共{total_pages}页）\n"
-                    f"⚠️ 低占用模式：文件将在{delete_delay}分钟后自动删除"
+                response = self._deliver_low_memory(
+                    item,
+                    manga_id,
+                    safe_title,
+                    chapter_files,
+                    chapter_info,
+                    chapter_summary,
                 )
-                if item.notifier is not None:
-                    try:
-                        item.notifier.file(pdf_path)
-                        self.logger.info(
-                            f"低占用模式：已自动发送PDF文件: "
-                            f"{os.path.basename(pdf_path)}"
-                        )
-                    # 此边界记录发送失败并继续完成下载任务。
-                    # pylint: disable-next=broad-exception-caught
-                    except Exception as send_error:
-                        self.logger.error(f"发送PDF文件失败: {send_error}")
-                else:
-                    self.logger.info(
-                        f"低占用模式：Web 来源下载 {manga_id} 不发送 QQ 文件"
-                    )
-                self._schedule_file_deletion(pdf_path, delete_delay)
             else:
                 response = (
                     f"✅ദ്ദി˶>ω<)✧ "
                     f"漫画ID {manga_id}{chapter_info} 下载并转换为PDF完成！\n\n"
-                    f"成功生成PDF文件（共{total_pages}页）\n"
-                    f"友情提示：输入'发送 {manga_id}'可以将PDF发送给您"
+                    f"{chapter_summary}\n"
+                    f"友情提示：输入'发送 {manga_id}'可获得全部章节合并PDF"
                 )
 
             if item.notifier is not None:
@@ -620,7 +680,10 @@ class DownloadManager:
             if self.operation_task_service is not None and operation_task_id:
                 self.operation_task_service.succeed(
                     operation_task_id,
-                    metadata={"page_count": total_pages},
+                    metadata={
+                        "page_count": total_pages,
+                        "chapter_count": len(chapter_files),
+                    },
                     context=operation_context,
                 )
 
@@ -659,6 +722,201 @@ class DownloadManager:
             self.operation_task_ids.pop(manga_id, None)
             if temp_download_dir is not None:
                 shutil.rmtree(temp_download_dir, ignore_errors=True)
+
+    def _process_sync_missing_download(  # pylint: disable=too-many-arguments, too-many-positional-arguments
+        self,
+        option: Any,
+        manga_id: str,
+        episode_list: List[Any],
+        chapter_pdf_dir: str,
+        operation_task_id: Optional[str],
+        operation_context: OperationContext,
+    ) -> None:
+        """同步更新任务：执行时重新对比本地章节，逐章补齐缺失章节 PDF
+
+        入队后远程可能又更新、本地可能已补齐，因此重新拉取对比（自愈），
+        只下载确实缺失的章节并逐章注册入库。
+        """
+        local_files = (
+            self.manga_repo.list_files(manga_id) if self.manga_repo is not None else []
+        )
+        missing, cannot_compare = compute_missing_chapters(episode_list, local_files)
+        if cannot_compare:
+            # 整本记录无法按章节比对，同步更新无法补缺，直接暴露错误
+            raise RuntimeError(
+                f"漫画 {manga_id} 仍为整本合并文件，无法执行章节同步更新"
+            )
+        missing_count = len(missing)
+        self.logger.info(f"同步更新漫画 {manga_id}: 待补 {missing_count} 章")
+        # 进度快照以缺失章数为总数，章节完成事件由下载器钩子推送
+        if self.progress_tracker is not None:
+            self.progress_tracker.start(manga_id, missing_count)
+        if missing_count == 0:
+            # 入队后本地已补齐（自愈）：任务直接成功，不再重复下载
+            self._finish_progress()
+            if self.operation_task_service is not None and operation_task_id:
+                self.operation_task_service.succeed(
+                    operation_task_id,
+                    metadata={
+                        "mode": "sync_missing",
+                        "chapter_count": 0,
+                        "page_count": 0,
+                    },
+                    context=operation_context,
+                )
+            return
+        downloaded_pages = 0
+        missing_photo_ids = {chapter["photo_id"] for chapter in missing}
+        for position, (photo_id, _photo_index, photo_title) in enumerate(
+            episode_list, start=1
+        ):
+            if str(photo_id) not in missing_photo_ids:
+                continue
+            if self._stop_event.is_set():
+                self.logger.info(f"程序正在关闭，漫画 {manga_id} 同步更新中止")
+                return
+            # 逐章下载，after_photo 章节插件同样触发生成该章 PDF
+            jmcomic.download_photo(photo_id, option=option)
+            source_path = Path(chapter_pdf_dir) / f"{photo_id}.pdf"
+            target_path = Path(chapter_pdf_dir) / f"{manga_id}-c{position}.pdf"
+            if not source_path.is_file():
+                raise RuntimeError(
+                    f"漫画 {manga_id} 第 {position} 章的同步下载产物缺失: "
+                    f"{source_path.name}"
+                )
+            os.replace(source_path, target_path)
+            chapter_pages = read_pdf_page_count(target_path)
+            downloaded_pages += chapter_pages
+            if self.manga_repo is not None:
+                self.manga_repo.add_chapter_file(
+                    manga_id=manga_id,
+                    chapter_index=position,
+                    file_path=str(target_path),
+                    page_count=chapter_pages,
+                    photo_id=str(photo_id),
+                    chapter_title=str(photo_title),
+                )
+            self.logger.info(
+                f"同步更新漫画 {manga_id}: 第 {position} 章已入库（{chapter_pages} 页）"
+            )
+        self._finish_progress()
+        if self.operation_task_service is not None and operation_task_id:
+            self.operation_task_service.succeed(
+                operation_task_id,
+                metadata={
+                    "mode": "sync_missing",
+                    "chapter_count": missing_count,
+                    "page_count": downloaded_pages,
+                },
+                context=operation_context,
+            )
+
+    def _persist_download_results(  # pylint: disable=too-many-arguments, too-many-positional-arguments
+        self,
+        item: DownloadQueueItem,
+        manga_id: str,
+        album_name: str,
+        album_author: str,
+        album_tags: str,
+        episode_list: List[Any],
+        chapter_files: List[Tuple[str, int]],
+        total_pages: int,
+    ) -> None:
+        """下载完成后把结果持久化：漫画记录、章节文件记录、标签与任务日志
+
+        各持久化步骤相互独立，单项失败记录日志后继续，不影响下载任务收尾。
+        """
+        # 持久化漫画元数据：首次下载时写入漫画记录与各章节文件记录
+        if self.manga_repo is not None:
+            try:
+                self.manga_repo.upsert(
+                    manga_id=manga_id,
+                    title=album_name,
+                    author=album_author,
+                    chapter_count=len(episode_list),
+                    page_count=total_pages,
+                    refresh_downloaded_at=True,
+                )
+                for chapter_index, (chapter_path, chapter_pages) in enumerate(
+                    chapter_files, start=1
+                ):
+                    photo_id, _photo_index, photo_title = episode_list[
+                        chapter_index - 1
+                    ]
+                    self.manga_repo.add_chapter_file(
+                        manga_id=manga_id,
+                        chapter_index=chapter_index,
+                        file_path=chapter_path,
+                        page_count=chapter_pages,
+                        photo_id=str(photo_id),
+                        chapter_title=str(photo_title),
+                    )
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                self.logger.error(f"持久化漫画元数据失败: {e}")
+        if self.tag_repo is not None:
+            try:
+                self._sync_tags_to_db(manga_id, album_tags)
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                self.logger.error(f"同步漫画标签失败: {e}")
+        if self.task_log_repo is not None and item.context.source == "qq":
+            # TaskLog 只保留 QQ 来源的历史记录，Web 来源以操作任务与审计为准
+            try:
+                self.task_log_repo.add(
+                    task_type="download",
+                    status="success",
+                    manga_id=manga_id,
+                    user_id=item.context.actor_user_id or "",
+                    group_id=item.context.actor_group_id or "",
+                    private=item.context.actor_group_id is None,
+                    message=f"标题: {album_name}, 共{total_pages}页",
+                )
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                self.logger.error(f"记录下载任务日志失败: {e}")
+
+    def _deliver_low_memory(
+        self,
+        item: DownloadQueueItem,
+        manga_id: str,
+        safe_title: str,
+        chapter_files: List[Tuple[str, int]],
+        chapter_info: str,
+        chapter_summary: str,
+    ) -> str:
+        """低占用模式交付：QQ 自动发送临时合并 PDF，全部文件延迟删除
+
+        QQ 端仍收到单个全章节合并 PDF：发送时临时合成、用完即删；
+        章节 PDF 与合并文件一并进入延迟删除，管理员收藏文件受保护。
+
+        Returns:
+            str: 发送给用户的下载完成消息
+        """
+        delete_delay = self.low_memory_delete_delay
+        if item.notifier is not None:
+            try:
+                merged_path = self._merge_chapters_for_send(
+                    manga_id, safe_title, chapter_files
+                )
+                item.notifier.file(merged_path)
+                self.logger.info(
+                    f"低占用模式：已自动发送合并PDF文件: "
+                    f"{os.path.basename(merged_path)}"
+                )
+                self._schedule_file_deletion(merged_path, delete_delay)
+            # 此边界记录发送失败并继续完成下载任务。
+            # pylint: disable-next=broad-exception-caught
+            except Exception as send_error:
+                self.logger.error(f"发送PDF文件失败: {send_error}")
+        else:
+            self.logger.info(f"低占用模式：Web 来源下载 {manga_id} 不发送 QQ 文件")
+        # 章节 PDF 同样进入延迟删除
+        for chapter_path, _pages in chapter_files:
+            self._schedule_file_deletion(chapter_path, delete_delay)
+        return (
+            f"✅ദ്ദി˶>ω<)✧ "
+            f"漫画ID {manga_id}{chapter_info} 下载完成！\n\n"
+            f"{chapter_summary}\n"
+            f"⚠️ 低占用模式：文件将在{delete_delay}分钟后自动删除"
+        )
 
     def _sync_tags_to_db(self, manga_id: str, tags: str) -> None:
         """将漫画标签同步到标签表
@@ -770,17 +1028,87 @@ class DownloadManager:
             return None
         return self.operation_task_ids.get(manga_id)
 
+    def request_sync_update(
+        self,
+        manga_id: str,
+        context: OperationContext,
+        missing_count: int,
+        notifier: Optional[DownloadNotifier] = None,
+    ) -> DownloadRequestItem:
+        """请求同步更新：只补缺失章节，绕过整本已下载拦截
+
+        任务记录 detail.mode=sync_missing 供重启恢复重建队列项；
+        同漫画活动任务去重语义与普通下载一致。
+
+        Args:
+            manga_id: 漫画ID
+            context: 操作来源上下文
+            missing_count: 检查更新得到的缺失章节数（用于任务摘要）
+            notifier: 通知器；Web/系统来源传 None 表示静默
+
+        Returns:
+            DownloadRequestItem: 入队结果（queued 或 duplicate）
+
+        Raises:
+            RuntimeError: 下载队列已经停止时
+        """
+        with self._queue_state_lock:
+            if not self.queue_running:
+                raise RuntimeError("下载队列已停止")
+            if manga_id in self.queued_tasks or manga_id in self.downloading_mangas:
+                self.logger.info(f"漫画ID {manga_id} 已存在活动下载任务")
+                return DownloadRequestItem(
+                    manga_id=manga_id,
+                    status="duplicate",
+                    task_id=self.operation_task_ids.get(manga_id),
+                )
+            operation_task_id = None
+            if self.operation_task_service is not None:
+                # 数据库活动任务优先：即使内存队列因重启丢失，也不能重复建任务
+                active = self.operation_task_service.find_active_download(manga_id)
+                if active is not None:
+                    self.logger.info(
+                        f"漫画ID {manga_id} 已有数据库活动任务 {active.id}，跳过同步更新入队"
+                    )
+                    return DownloadRequestItem(
+                        manga_id=manga_id, status="duplicate", task_id=active.id
+                    )
+                operation_task = self.operation_task_service.create(
+                    task_type="download",
+                    context=context,
+                    manga_id=manga_id,
+                    summary=f"同步更新缺失章节（{missing_count} 章）",
+                    detail={"mode": "sync_missing"},
+                )
+                operation_task_id = operation_task.id
+                self.operation_task_ids[manga_id] = operation_task.id
+            item = DownloadQueueItem(
+                manga_id=manga_id,
+                context=context,
+                operation_task_id=operation_task_id,
+                notifier=notifier,
+                mode="sync_missing",
+            )
+            self.queued_tasks[manga_id] = item
+            self.download_queue.put(item)
+        self.logger.info(f"漫画ID {manga_id} 的同步更新任务已加入队列")
+        return DownloadRequestItem(
+            manga_id=manga_id, status="queued", task_id=operation_task_id
+        )
+
     def enqueue_existing_task(
         self,
         manga_id: str,
         task_id: str,
         context: Optional[OperationContext] = None,
+        mode: str = "album",
     ) -> bool:
         """把既有任务记录重新装入内存队列（不新建数据库记录）。
 
         用于批量重试与启动续传：任务已在数据库中处于 queued 状态，
         只需装入内存队列即可被下载线程消费。notifier 为 None 表示静默
-        （QQ 上下文未持久化，恢复后不发送消息）。
+        （QQ 上下文未持久化，恢复后不发送消息）。mode 为任务执行模式
+        （album/sync_missing），由任务 detail 恢复。
 
         Returns:
             True 入队成功；False 已有同漫画活动任务，跳过
@@ -799,6 +1127,7 @@ class DownloadManager:
                 context=context or OperationContext.system(),
                 operation_task_id=task_id,
                 notifier=None,
+                mode=mode,
             )
             self.queued_tasks[manga_id] = item
             self.operation_task_ids[manga_id] = task_id
@@ -874,6 +1203,8 @@ class DownloadManager:
                     task.manga_id,
                     task.id,
                     context=OperationContext.system(),
+                    # 重启恢复按任务 detail.mode 重建队列项（detail 为空按整本）
+                    mode=str((task.detail or {}).get("mode") or "album"),
                 )
             except RuntimeError as error:
                 self.logger.error(f"下载队列已停止，启动恢复中止: {error}")

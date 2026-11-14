@@ -71,7 +71,7 @@ def test_data_import_validate_and_apply_flow(db_manager, tmp_path) -> None:
             headers=headers,
         )
         assert preview.status_code == 200
-        assert preview.json()["schema_revision"] == "0032_manga_folders"
+        assert preview.json()["schema_revision"] == "0033_manga_chapters"
         assert preview.json()["table_counts"]["manga"] == 1
         assert preview.json()["path_warnings"] == []
 

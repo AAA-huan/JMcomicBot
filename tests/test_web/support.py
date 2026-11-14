@@ -35,10 +35,12 @@ from src.database.repositories import (
 )
 from src.permission.manager import PermissionManager
 from src.service import (
+    ChapterizeService,
     DataMigrationService,
     DownloadQueueService,
     MangaBlacklistService,
     MangaService,
+    MangaUpdateService,
     OperationTaskService,
     OptionFileService,
     PageImageService,
@@ -131,6 +133,31 @@ class FakeDownloadQueue:
             task = self.task_service.create("download", context, manga_id=manga_id)
             self.queued_task_ids[manga_id] = task.id
             self.requested_manga_ids.append(manga_id)
+            return DownloadRequestItem(
+                manga_id=manga_id, status="queued", task_id=task.id
+            )
+
+    def request_sync_update(
+        self, manga_id: str, context, missing_count: int, notifier=None
+    ) -> DownloadRequestItem:
+        """同步更新入队替身：任务 detail.mode 记为 sync_missing。"""
+        del notifier
+        with self._lock:
+            existing_task_id = self.queued_task_ids.get(manga_id)
+            if existing_task_id is not None:
+                return DownloadRequestItem(
+                    manga_id=manga_id,
+                    status="duplicate",
+                    task_id=existing_task_id,
+                )
+            task = self.task_service.create(
+                "download",
+                context,
+                manga_id=manga_id,
+                summary=f"同步更新缺失章节（{missing_count} 章）",
+                detail={"mode": "sync_missing"},
+            )
+            self.queued_task_ids[manga_id] = task.id
             return DownloadRequestItem(
                 manga_id=manga_id, status="queued", task_id=task.id
             )
@@ -317,6 +344,12 @@ def build_web_context(  # pylint: disable=too-many-locals
     manga_service_holder["service"] = manga_service
 
     dependencies = WebDependencies(
+        chapterize_service=ChapterizeService(
+            manga_repository=manga_repo,
+            audit_repository=audit_repo,
+            operation_task_service=task_service,
+            download_root=str(download_root),
+        ),
         auth_service=WebAuthService(
             WebAdminRepository(db_manager),
             WebSessionRepository(db_manager),
@@ -348,6 +381,12 @@ def build_web_context(  # pylint: disable=too-many-locals
             audit_repository=audit_repo,
         ),
         manga_service=manga_service,
+        manga_update_service=MangaUpdateService(
+            manga_repository=manga_repo,
+            audit_repository=audit_repo,
+            operation_task_service=task_service,
+            download_queue=download_queue,
+        ),
         manga_blacklist_service=blacklist_service,
         download_service=DownloadQueueService(
             download_queue,
@@ -387,7 +426,7 @@ def build_web_context(  # pylint: disable=too-many-locals
             download_root=str(download_root),
         ),
         reading_progress_service=ReadingProgressService(
-            ReadingProgressRepository(db_manager), manga_repo
+            ReadingProgressRepository(db_manager), manga_repo, audit_repo
         ),
         reading_setting_service=ReadingSettingService(
             ReadingSettingRepository(db_manager), audit_repo

@@ -5,10 +5,12 @@ from typing import Callable, Optional
 
 from src.download.progress import DownloadProgressTracker
 from src.service import (
+    ChapterizeService,
     DataMigrationService,
     DownloadService,
     MangaBlacklistService,
     MangaService,
+    MangaUpdateService,
     PageImageService,
     PermissionService,
     ReadingProgressService,
@@ -42,10 +44,12 @@ class WebDependencies:  # pylint: disable=too-many-instance-attributes
     """由 MangaBot 构造并注入 Web 应用的服务集合。"""
 
     auth_service: WebAuthService
+    chapterize_service: ChapterizeService
     manga_query_service: MangaQueryService
     task_query_service: TaskQueryService
     system_service: SystemService
     manga_service: MangaService
+    manga_update_service: MangaUpdateService
     manga_blacklist_service: MangaBlacklistService
     download_service: DownloadService
     message_manager: MessageManager

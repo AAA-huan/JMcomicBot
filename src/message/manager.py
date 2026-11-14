@@ -32,6 +32,8 @@ class SendTask:
     operation_task_id: Optional[str] = None
     status: str = "pending"  # pending / done / failed
     error: Optional[str] = field(default=None)
+    # 临时合并文件标记：发送成功后由队列收尾删除，不落库
+    cleanup_after_send: bool = False
 
 
 class MessageManager:
@@ -373,6 +375,18 @@ class MessageManager:
                 )
         finally:
             self._current_sending_file = None
+            # 临时合并文件发送成功后立即删除，释放磁盘空间；
+            # 发送失败时保留文件，断线重发机制仍可使用
+            if task.cleanup_after_send and task.status == "done":
+                try:
+                    os.remove(task.file_path)
+                    self.logger.info(
+                        f"临时合并文件已发送并删除: {os.path.basename(task.file_path)}"
+                    )
+                except OSError as cleanup_error:
+                    self.logger.error(
+                        f"删除临时合并文件失败: {task.file_path}, {cleanup_error}"
+                    )
             with self._queue_count_lock:
                 self._queue_count -= 1
             with self._result_cond:
@@ -470,6 +484,7 @@ class MessageManager:
         *,
         source: str = "qq",
         requested_by: Optional[str] = None,
+        cleanup_after_send: bool = False,
     ) -> None:
         """
         发送文件（进入文件发送队列串行执行，直到该文件发送完成或失败）
@@ -481,6 +496,7 @@ class MessageManager:
             private: 是否为私聊
             source: 发送来源（qq / web / system），用于补写任务记录
             requested_by: 请求人 QQ 号，缺省取 user_id
+            cleanup_after_send: 发送成功后删除文件（仅临时合并文件使用）
 
         Raises:
             FileNotFoundError: 当文件不存在时
@@ -516,6 +532,7 @@ class MessageManager:
             private=private,
             source=source,
             requested_by=requested_by or user_id,
+            cleanup_after_send=cleanup_after_send,
         )
         self._enqueue_file_task(task)
 
