@@ -11,4 +11,18 @@ download:
     base: ./downloads  # 基础下载目录, 不用改
 
 # 插件配置（以下为示例；bot 代码会自动注入等价的 img2pdf 与 download_progress 插件，
-# 并始终用真实章节数覆盖 img2pdf 的 filename_rule 与 pdf_dir，此处无需配置）
+# 并始终覆盖 img2pdf 的 filename_rule（固定 Pid，产出 {photo_id}.pdf）与 pdf_dir
+# （downloads/{漫画ID}/，一章一个 PDF），此处无需配置。
+#
+# 章节化布局说明：每章下载完成后由 after_photo 阶段的 img2pdf 插件生成该章 PDF，
+# 产物由代码重命名为规范名 downloads/{漫画ID}/{漫画ID}-c{章节序号}.pdf 并入库。
+# QQ 发送时会临时合并为单个全章节 PDF 发送（用完即删）。
+#
+# 自定义 img2pdf 时仅需在 after_photo 中给出其他 kwargs（如 delete_original_file），
+# filename_rule 与 pdf_dir 始终由代码覆盖：
+#
+# plugins:
+#   after_photo:
+#     - plugin: img2pdf
+#       kwargs:
+#         delete_original_file: true  # 生成章节 PDF 后删除该章原图（默认 true）
