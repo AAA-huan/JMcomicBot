@@ -505,8 +505,32 @@ function switchCollection(
   })
 }
 
-function fileDownloadUrl(fileId: number): string {
-  return `/api/v1/files/${fileId}/content`
+/** 行内「下载」按钮：整本导出接口（合并 PDF），保持点一下拿到整本的语义。 */
+function mangaExportHref(manga: Manga): string {
+  return `/api/v1/mangas/${manga.id}/export?format=pdf`
+}
+
+/** 章节徽标：整本记录显示「整本」；章节布局显示已读/本地可用章数，缺章警示。 */
+function chapterBadge(
+  manga: Manga,
+): { label: string; color: string | undefined; title: string } | null {
+  const ready = manga.ready_chapter_count ?? 0
+  if (ready <= 0) return null
+  const hasWhole = manga.files.some(
+    (file) => file.status === 'ready' && file.chapter_index === 0,
+  )
+  if (hasWhole) {
+    return { label: '整本', color: 'primary', title: '本地为整本合并 PDF' }
+  }
+  const read = manga.chapters_read ?? 0
+  const incomplete = ready < manga.chapter_count
+  return {
+    label: `已读 ${read}/${ready} 章`,
+    color: incomplete ? 'warning' : 'success',
+    title: incomplete
+      ? `本地缺 ${manga.chapter_count - ready} 章，可同步更新`
+      : '本地章节齐全',
+  }
 }
 
 function applySearch(): void {
@@ -1082,7 +1106,19 @@ watch(
                 </router-link>
               </td>
               <td class="text-no-wrap">{{ manga.id }}</td>
-              <td class="text-no-wrap">{{ manga.chapter_count }} / {{ manga.page_count }}</td>
+              <td class="text-no-wrap">
+                {{ manga.chapter_count }} / {{ manga.page_count }}
+                <v-chip
+                  v-if="chapterBadge(manga)"
+                  size="x-small"
+                  variant="tonal"
+                  class="ml-1"
+                  :color="chapterBadge(manga)!.color"
+                  :title="chapterBadge(manga)!.title"
+                >
+                  {{ chapterBadge(manga)!.label }}
+                </v-chip>
+              </td>
               <td>
                 <v-chip
                   v-for="tag in manga.tags"
@@ -1111,8 +1147,8 @@ watch(
                   icon="mdi-file-download-outline"
                   size="small"
                   variant="text"
-                  :href="fileDownloadUrl(manga.files[0].id)"
-                  aria-label="下载 PDF"
+                  :href="mangaExportHref(manga)"
+                  aria-label="下载整本合并 PDF"
                 />
                 <v-btn
                   v-else-if="manga.status === 'favorited'"
@@ -1194,6 +1230,16 @@ watch(
                 {{ labelOf(MANGA_STATUS_LABELS, mangaStatusKey(manga)) }}
               </v-chip>
               <v-chip
+                v-if="chapterBadge(manga)"
+                size="x-small"
+                variant="tonal"
+                class="mr-1"
+                :color="chapterBadge(manga)!.color"
+                :title="chapterBadge(manga)!.title"
+              >
+                {{ chapterBadge(manga)!.label }}
+              </v-chip>
+              <v-chip
                 v-for="tag in manga.tags"
                 :key="tag"
                 size="x-small"
@@ -1221,8 +1267,8 @@ watch(
                   icon="mdi-file-download-outline"
                   size="small"
                   variant="text"
-                  :href="fileDownloadUrl(manga.files[0].id)"
-                  aria-label="下载 PDF"
+                  :href="mangaExportHref(manga)"
+                  aria-label="下载整本合并 PDF"
                 />
                 <v-btn
                   v-else-if="manga.status === 'favorited'"

@@ -1,17 +1,26 @@
 """漫画查询、元数据修改与删除 API。"""
 
 from dataclasses import asdict
+from pathlib import Path
 from typing import Annotated, Callable, List, Optional
 
-from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, Field
+import os
 
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
+
+from src.logging.logger_config import logger
 from src.service import (
     BlacklistBatchResult,
     BlacklistOutcome,
     MangaDeleteOutcome,
 )
-from src.service.manga_service import ADMIN_FAVORITE_DELETE_MESSAGE
+from src.service.manga_service import (
+    ADMIN_FAVORITE_DELETE_MESSAGE,
+    MangaFileDownloadError,
+)
 from src.service.web_auth_service import AuthenticatedSession
 from src.web.dependencies import WebDependencies
 from src.web.errors import ApiError
@@ -22,6 +31,14 @@ AuthenticateCallable = Callable[..., AuthenticatedSession]
 
 # 批量删除单次请求上限，避免一个请求内执行过多磁盘操作
 BATCH_DELETE_LIMIT = 100
+
+
+def _remove_temp_export(file_path: Path) -> None:
+    """响应完成后删除临时导出文件；删除失败仅记录，不影响已完成的响应。"""
+    try:
+        os.remove(file_path)
+    except OSError as error:
+        logger.error(f"删除临时导出文件失败: {file_path}, {error}")
 
 
 class MangaMetadataPatchRequest(BaseModel):
@@ -78,6 +95,43 @@ def _raise_delete_error(outcome: MangaDeleteOutcome) -> None:
     if outcome.error_code == "delete_directory_missing":
         raise ApiError(500, "DOWNLOAD_DIRECTORY_MISSING", "下载目录不存在，请检查配置")
     raise ApiError(500, "DELETE_FAILED", "删除漫画失败")
+
+
+def _parse_chapter_param(chapters: Optional[str]) -> Optional[List[int]]:
+    """解析 chapters 查询参数（逗号分隔章节序号），空值表示全部章节。"""
+    if chapters is None or not chapters.strip():
+        return None
+    chapter_list: List[int] = []
+    for part in chapters.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            index = int(token)
+        except ValueError as error:
+            raise ApiError(
+                400, "INVALID_CHAPTERS", f"章节序号必须是整数: {token}"
+            ) from error
+        if index < 1:
+            raise ApiError(400, "INVALID_CHAPTERS", f"章节序号必须从 1 开始: {token}")
+        chapter_list.append(index)
+    return chapter_list or None
+
+
+def _raise_export_error(error: MangaFileDownloadError) -> None:
+    """把导出解析失败映射为明确的 HTTP 错误。"""
+    if error.error_code == "MANGA_NOT_FOUND":
+        raise ApiError(404, "MANGA_NOT_FOUND", error.message)
+    if error.error_code == "MANGA_FAVORITED":
+        raise ApiError(409, "MANGA_FAVORITED", error.message)
+    if error.error_code == "MISSING_CHAPTERS":
+        raise ApiError(400, "MISSING_CHAPTERS", error.message)
+    if error.error_code == "INVALID_EXPORT_FORMAT":
+        raise ApiError(400, "INVALID_EXPORT_FORMAT", error.message)
+    if error.error_code == "FILE_PATH_INVALID":
+        raise ApiError(500, "FILE_PATH_INVALID", error.message)
+    # FILE_MISSING 及未知编码按资源不存在处理
+    raise ApiError(404, error.error_code, error.message)
 
 
 def create_manga_router(
@@ -193,6 +247,44 @@ def create_manga_router(
         if manga is None:
             raise ApiError(404, "MANGA_NOT_FOUND", "未找到指定漫画")
         return [asdict(item) for item in manga.files]
+
+    @router.get("/mangas/{manga_id}/export")
+    def export_manga(
+        manga_id: str,
+        request: Request,
+        authenticated: Annotated[AuthenticatedSession, Depends(authenticate)],
+        export_format: Annotated[
+            str, Query(alias="format", pattern="^(pdf|zip)$")
+        ] = "pdf",
+        chapters: Optional[str] = None,
+    ) -> FileResponse:
+        """导出漫画：format=pdf 合并导出（默认），format=zip 章节打包导出。
+
+        Cookie 鉴权 GET 直链，浏览器可直接下载；临时合并/打包文件在
+        响应完成后删除。chapters 仅对 zip 生效，缺省导出全部就绪章节。
+        """
+        chapter_list = _parse_chapter_param(chapters)
+        context = build_operation_context(request, authenticated)
+        try:
+            file_path, download_name, is_temporary = (
+                dependencies.manga_service.resolve_export(
+                    manga_id, export_format, chapter_list, context
+                )
+            )
+        except MangaFileDownloadError as error:
+            _raise_export_error(error)
+            raise  # 上一行必然抛出；此处满足类型检查器
+        background = (
+            BackgroundTask(_remove_temp_export, file_path) if is_temporary else None
+        )
+        return FileResponse(
+            file_path,
+            filename=download_name,
+            media_type=(
+                "application/pdf" if export_format == "pdf" else "application/zip"
+            ),
+            background=background,
+        )
 
     def change_favorite(
         manga_id: str,

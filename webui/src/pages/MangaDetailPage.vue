@@ -5,7 +5,7 @@ import { useDisplay } from 'vuetify'
 
 import { errorMessage } from '@/api/client'
 import { setFavorite } from '@/api/favorites'
-import { fileDownloadUrl, getReadingProgress } from '@/api/files'
+import { fileDownloadUrl, getReadingProgress, mangaExportUrl } from '@/api/files'
 import {
   addFolderMangas,
   createFolder,
@@ -45,13 +45,103 @@ const toast = useToast()
 const mangaId = String(route.params.mangaId ?? '')
 
 const manga = ref<Manga | null>(null)
-// 最早添加的可阅读章节用于展示漫画第一页。
+// 章节序号最小的可阅读章节用于展示漫画第一页（整本记录优先正章节）。
 const coverFile = computed(() => manga.value?.files
   .filter((file) => file.status === 'ready')
-  .slice().sort((left, right) => left.id - right.id)[0])
+  .slice()
+  .sort((left, right) =>
+    left.chapter_index - right.chapter_index || left.id - right.id)[0])
 const loading = ref(false)
 const error = ref('')
 const actionLoading = ref(false)
+
+/** 章节文件按章节序号升序（整本记录 chapter_index=0 排最前）。 */
+const sortedFiles = computed(() =>
+  (manga.value?.files ?? [])
+    .slice()
+    .sort((left, right) => left.chapter_index - right.chapter_index || left.id - right.id))
+
+/** 可勾选导出的正章节（ready 且 chapter_index > 0）。 */
+const readyChapterFiles = computed(() =>
+  sortedFiles.value.filter(
+    (file) => file.status === 'ready' && file.chapter_index > 0,
+  ))
+
+const hasReadyFiles = computed(() =>
+  (manga.value?.files ?? []).some((file) => file.status === 'ready'))
+
+/** 本地缺失章节数：远程章节数与就绪章节数之差（下限 0）。 */
+const missingChapterCount = computed(() => {
+  const current = manga.value
+  if (!current) return 0
+  const readyCount = current.ready_chapter_count
+    ?? readyChapterFiles.value.length
+  return Math.max(0, current.chapter_count - readyCount)
+})
+
+// 章节勾选导出：记录选中的章节序号
+const selectedChapterIndexes = ref<number[]>([])
+const selectableChapterIndexes = computed(() =>
+  readyChapterFiles.value.map((file) => file.chapter_index))
+const selectionState = computed<'none' | 'all' | 'partial'>(() => {
+  const selected = selectedChapterIndexes.value.length
+  const total = selectableChapterIndexes.value.length
+  if (selected === 0) return 'none'
+  if (selected === total) return 'all'
+  return 'partial'
+})
+
+function toggleSelectAll(): void {
+  if (selectionState.value === 'all') {
+    selectedChapterIndexes.value = []
+  } else {
+    selectedChapterIndexes.value = [...selectableChapterIndexes.value]
+  }
+}
+
+function isSelected(chapterIndex: number): boolean {
+  return selectedChapterIndexes.value.includes(chapterIndex)
+}
+
+function toggleSelected(chapterIndex: number): void {
+  const selected = selectedChapterIndexes.value
+  if (selected.includes(chapterIndex)) {
+    selectedChapterIndexes.value = selected.filter((i) => i !== chapterIndex)
+  } else {
+    selectedChapterIndexes.value = [...selected, chapterIndex].sort(
+      (left, right) => left - right,
+    )
+  }
+}
+
+/** 导出所选章节 zip：浏览器直接下载，不新增入库。 */
+function exportSelectedChapters(): void {
+  if (selectedChapterIndexes.value.length === 0) return
+  window.location.href = mangaExportUrl(
+    mangaId,
+    'zip',
+    selectedChapterIndexes.value,
+  )
+}
+
+// 导出前预检确认：本地章节不全时提示可先同步更新
+const exportConfirm = ref(false)
+const exportPendingFormat = ref<'pdf' | 'zip'>('pdf')
+
+function askExport(format: 'pdf' | 'zip'): void {
+  if (!hasReadyFiles.value) return
+  exportPendingFormat.value = format
+  if (missingChapterCount.value > 0) {
+    exportConfirm.value = true
+    return
+  }
+  window.location.href = mangaExportUrl(mangaId, format)
+}
+
+function confirmExport(): void {
+  exportConfirm.value = false
+  window.location.href = mangaExportUrl(mangaId, exportPendingFormat.value)
+}
 
 const editDialog = ref(false)
 const editForm = reactive({ title: '', author: '', tags: '' })
@@ -188,6 +278,32 @@ async function loadProgresses(files: MangaFile[]): Promise<void> {
       }),
   )
 }
+
+/** 章节序号最小的就绪文件（重新阅读入口）。 */
+const firstReadyFile = computed(() =>
+  sortedFiles.value.find((file) => file.status === 'ready'))
+
+/** 整本汇总进度：第一个未读章节（无进度或未读完的最小章节序号）。 */
+const firstUnreadFile = computed(() => {
+  const files = readyChapterFiles.value.length > 0
+    ? readyChapterFiles.value
+    : sortedFiles.value.filter((file) => file.status === 'ready')
+  for (const file of files) {
+    const progress = progressByFile[file.id]
+    if (!progress || progress.updated_at === null || progress.page_count <= 0) {
+      return file
+    }
+    if (progress.page_number < progress.page_count) return file
+  }
+  return null
+})
+
+const summaryReadLabel = computed(() => {
+  const current = manga.value
+  if (!current) return ''
+  const ready = current.ready_chapter_count ?? 0
+  return `已读 ${current.chapters_read ?? 0}/${ready} 章`
+})
 
 function openReader(file: MangaFile): void {
   void router.push({
@@ -401,6 +517,18 @@ onMounted(load)
               <div v-if="manga.remote_metadata" class="text-caption text-medium-emphasis">
                 站点当前：{{ manga.remote_metadata.chapter_count }} 章 / {{ manga.remote_metadata.page_count ?? '未知' }} 页（与本地文件分别记录）
               </div>
+              <div v-if="manga.ready_chapter_count" class="text-caption text-medium-emphasis">
+                {{ summaryReadLabel }}
+                <v-chip
+                  v-if="missingChapterCount > 0"
+                  size="x-small"
+                  variant="tonal"
+                  color="warning"
+                  class="ml-1"
+                >
+                  本地缺 {{ missingChapterCount }} 章，可同步更新
+                </v-chip>
+              </div>
             </v-col>
             <v-col cols="12" sm="6">
               <div class="text-caption text-medium-emphasis">
@@ -453,6 +581,46 @@ onMounted(load)
             @click="searchSameAuthor"
           >
             查询同作者
+          </v-btn>
+          <v-btn
+            v-if="firstUnreadFile"
+            variant="tonal"
+            size="small"
+            density="comfortable"
+            prepend-icon="mdi-book-open-outline"
+            @click="openReader(firstUnreadFile)"
+          >
+            继续阅读
+          </v-btn>
+          <v-btn
+            v-else-if="firstReadyFile"
+            variant="tonal"
+            size="small"
+            density="comfortable"
+            prepend-icon="mdi-refresh"
+            @click="openReader(firstReadyFile)"
+          >
+            重新阅读
+          </v-btn>
+          <v-btn
+            variant="tonal"
+            size="small"
+            density="comfortable"
+            prepend-icon="mdi-download"
+            :disabled="!hasReadyFiles"
+            @click="askExport('pdf')"
+          >
+            下载合并PDF
+          </v-btn>
+          <v-btn
+            variant="tonal"
+            size="small"
+            density="comfortable"
+            prepend-icon="mdi-folder-zip-outline"
+            :disabled="!hasReadyFiles"
+            @click="askExport('zip')"
+          >
+            章节zip
           </v-btn>
           <v-btn
             variant="tonal"
@@ -556,9 +724,35 @@ onMounted(load)
         />
 
         <template v-else-if="!mobile">
+          <div
+            v-if="selectedChapterIndexes.length > 0"
+            class="d-flex align-center ga-2 px-4 pt-3"
+          >
+            <span class="text-body-2 text-medium-emphasis">
+              已选 {{ selectedChapterIndexes.length }} 章
+            </span>
+            <v-btn
+              variant="tonal"
+              size="small"
+              prepend-icon="mdi-folder-zip-outline"
+              @click="exportSelectedChapters"
+            >
+              导出所选章节
+            </v-btn>
+          </div>
           <v-table>
             <thead>
               <tr>
+                <th v-if="readyChapterFiles.length > 0" class="px-2">
+                  <v-checkbox-btn
+                    :model-value="selectionState === 'all'"
+                    :indeterminate="selectionState === 'partial'"
+                    aria-label="全选章节"
+                    hide-details
+                    @update:model-value="toggleSelectAll"
+                  />
+                </th>
+                <th>章节</th>
                 <th>文件名</th>
                 <th>页数</th>
                 <th>大小</th>
@@ -567,7 +761,27 @@ onMounted(load)
               </tr>
             </thead>
             <tbody>
-              <tr v-for="file in manga.files" :key="file.id">
+              <tr v-for="file in sortedFiles" :key="file.id">
+                <td v-if="readyChapterFiles.length > 0" class="px-2">
+                  <v-checkbox-btn
+                    v-if="file.status === 'ready' && file.chapter_index > 0"
+                    :model-value="isSelected(file.chapter_index)"
+                    :aria-label="`选择第${file.chapter_index}章`"
+                    hide-details
+                    @update:model-value="toggleSelected(file.chapter_index)"
+                  />
+                </td>
+                <td>
+                  <v-chip v-if="file.chapter_index === 0" size="small" variant="tonal">
+                    整本
+                  </v-chip>
+                  <span v-else class="text-no-wrap">
+                    第{{ file.chapter_index }}章
+                    <span v-if="file.chapter_title || file.photo_id" class="text-medium-emphasis">
+                      {{ file.chapter_title || file.photo_id }}
+                    </span>
+                  </span>
+                </td>
                 <td>{{ file.display_name }}</td>
                 <td>{{ file.page_count }}</td>
                 <td>{{ formatBytes(file.file_size_bytes) }}</td>
@@ -614,8 +828,14 @@ onMounted(load)
         </template>
 
         <v-list v-else lines="two">
-          <v-list-item v-for="file in manga.files" :key="file.id">
-            <v-list-item-title class="text-wrap">{{ file.display_name }}</v-list-item-title>
+          <v-list-item v-for="file in sortedFiles" :key="file.id">
+            <v-list-item-title class="text-wrap">
+              <template v-if="file.chapter_index > 0">
+                第{{ file.chapter_index }}章 {{ file.chapter_title || file.photo_id || '' }}
+              </template>
+              <template v-else>整本</template>
+              · {{ file.display_name }}
+            </v-list-item-title>
             <v-list-item-subtitle>
               {{ file.page_count }} 页 · {{ formatBytes(file.file_size_bytes) }}
               <template
@@ -628,6 +848,15 @@ onMounted(load)
                 · 已读 {{ progressByFile[file.id].page_number }}/{{ progressByFile[file.id].page_count }}
               </template>
             </v-list-item-subtitle>
+            <template #prepend>
+              <v-checkbox-btn
+                v-if="file.status === 'ready' && file.chapter_index > 0"
+                :model-value="isSelected(file.chapter_index)"
+                :aria-label="`选择第${file.chapter_index}章`"
+                hide-details
+                @update:model-value="toggleSelected(file.chapter_index)"
+              />
+            </template>
             <template #append>
               <div class="d-flex align-center ga-1">
                 <v-chip
@@ -664,6 +893,16 @@ onMounted(load)
               </div>
             </template>
           </v-list-item>
+          <div v-if="selectedChapterIndexes.length > 0" class="px-4 pb-3">
+            <v-btn
+              block
+              variant="tonal"
+              prepend-icon="mdi-folder-zip-outline"
+              @click="exportSelectedChapters"
+            >
+              导出所选章节（{{ selectedChapterIndexes.length }} 章）
+            </v-btn>
+          </div>
         </v-list>
 
         <v-divider />
@@ -710,6 +949,14 @@ onMounted(load)
       confirm-text="确认删除"
       :loading="deleteLoading"
       @confirm="confirmDelete"
+    />
+
+    <ConfirmDialog
+      v-model="exportConfirm"
+      title="本地章节不全"
+      :text="`本地缺少 ${missingChapterCount} 章，导出仅包含已有 ${manga?.ready_chapter_count ?? 0} 章；可先「检查更新」并同步缺失章节补全。是否继续导出？`"
+      confirm-text="继续导出"
+      @confirm="confirmExport"
     />
 
     <ConfirmDialog

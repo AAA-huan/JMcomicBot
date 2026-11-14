@@ -1,9 +1,11 @@
 """漫画应用服务，统一执行元数据修改与删除流程。"""
 
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from uuid import uuid4
 
 import os
+import zipfile
 
 from src.database.repositories import (
     AuditEventRepository,
@@ -163,6 +165,156 @@ class MangaService:
         )
         merge_chapter_pdfs(chapter_paths, merged_path)
         return merged_path
+
+    def resolve_export(  # pylint: disable=too-many-locals
+        self,
+        manga_id: str,
+        export_format: str,
+        chapters: Optional[Sequence[int]] = None,
+        context: Optional[OperationContext] = None,
+    ) -> Tuple[Path, str, bool]:
+        """解析 WebUI 导出请求，返回 (文件路径, 下载文件名, 是否临时文件)
+
+        format=pdf：有整本记录直接返回该文件；否则把全部就绪章节顺序
+        合并为临时文件（响应完成后由调用方删除）。
+        format=zip：把所选章节（缺省全部就绪章节）打包为 zip；所选章节
+        缺少就绪文件时返回 MISSING_CHAPTERS，提示先同步更新。
+
+        Raises:
+            MangaFileDownloadError: MANGA_NOT_FOUND / MANGA_FAVORITED /
+                INVALID_EXPORT_FORMAT / INVALID_CHAPTERS / FILE_MISSING /
+                MISSING_CHAPTERS。
+        """
+        if export_format not in ("pdf", "zip"):
+            raise MangaFileDownloadError(
+                "INVALID_EXPORT_FORMAT", "导出格式只支持 pdf 或 zip"
+            )
+        manga = self.manga_repository.get(manga_id)
+        if manga is None:
+            raise MangaFileDownloadError("MANGA_NOT_FOUND", f"未找到漫画 {manga_id}")
+        if manga.status == "favorited":
+            raise MangaFileDownloadError("MANGA_FAVORITED", "漫画尚未下载，无法导出")
+        ready_files = sorted(
+            (f for f in manga.files if f.status == "ready" and f.relative_path),
+            key=lambda f: f.chapter_index,
+        )
+        if not ready_files:
+            raise MangaFileDownloadError("FILE_MISSING", "未找到漫画的PDF文件")
+
+        chapter_files = [f for f in ready_files if f.chapter_index > 0]
+        if export_format == "pdf":
+            resolution = self._resolve_pdf_export(manga, chapter_files, ready_files)
+        else:
+            resolution = self._resolve_zip_export(manga, ready_files, chapters)
+        file_path, download_name, is_temporary = resolution
+        operation_context = context or OperationContext.system()
+        self.audit_repository.record(
+            event_type="manga.exported",
+            source=operation_context.source,
+            result="succeeded",
+            actor_user_id=operation_context.actor_user_id,
+            actor_group_id=operation_context.actor_group_id,
+            client_ip=operation_context.client_ip,
+            target_type="manga",
+            target_id=manga_id,
+            metadata={
+                "export_format": export_format,
+                "chapter_count": len(chapter_files) or 1,
+            },
+        )
+        return file_path, download_name, is_temporary
+
+    def _resolve_pdf_export(
+        self,
+        manga: Any,
+        chapter_files: List[Any],
+        ready_files: List[Any],
+    ) -> Tuple[Path, str, bool]:
+        """解析合并 PDF 导出：整本记录直发原文件，章节布局临时合并。"""
+        if not chapter_files:
+            whole_file = self._resolve_pdf_path(ready_files[0].relative_path)
+            if not whole_file.is_file():
+                raise MangaFileDownloadError("FILE_MISSING", "文件不存在")
+            return (
+                whole_file,
+                ready_files[0].display_name or whole_file.name,
+                False,
+            )
+        chapter_paths: List[Path] = []
+        for chapter_file in chapter_files:
+            candidate = self._resolve_pdf_path(chapter_file.relative_path)
+            if not candidate.is_file():
+                raise MangaFileDownloadError(
+                    "FILE_MISSING", f"章节PDF不存在: {candidate.name}"
+                )
+            chapter_paths.append(candidate)
+        # 导出与 QQ 发送使用不同的临时名，避免覆盖正在发送中的合并文件
+        merged_dir = Path(self.download_root) / "temp-merge"
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        merged_path = merged_dir / (
+            build_pdf_filename(
+                manga.id, sanitize_filename(manga.title), len(chapter_paths)
+            )
+            + "-export.pdf"
+        )
+        merge_chapter_pdfs(chapter_paths, merged_path)
+        return (
+            merged_path,
+            build_pdf_filename(
+                manga.id, sanitize_filename(manga.title), len(chapter_paths)
+            )
+            + ".pdf",
+            True,
+        )
+
+    def _resolve_zip_export(
+        self,
+        manga: Any,
+        ready_files: List[Any],
+        chapters: Optional[Sequence[int]],
+    ) -> Tuple[Path, str, bool]:
+        """解析章节 zip 导出，逐个校验所选章节均有就绪文件。"""
+        by_index = {f.chapter_index: f for f in ready_files}
+        if chapters is None:
+            selected_indexes = sorted(by_index)
+        else:
+            selected_indexes = sorted(set(chapters))
+            missing = [str(i) for i in selected_indexes if i not in by_index]
+            if missing:
+                raise MangaFileDownloadError(
+                    "MISSING_CHAPTERS",
+                    f"本地缺少章节 {', '.join(missing)}，请先同步更新补全",
+                )
+        if not selected_indexes:
+            raise MangaFileDownloadError("FILE_MISSING", "未找到漫画的PDF文件")
+
+        safe_title = sanitize_filename(manga.title)
+        temp_dir = Path(self.download_root) / "temp-merge"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        zip_path = temp_dir / (f"{manga.id}-{safe_title}-章节-{uuid4().hex[:8]}.zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as archive:
+            for index in selected_indexes:
+                chapter_file = by_index[index]
+                candidate = self._resolve_pdf_path(chapter_file.relative_path)
+                if not candidate.is_file():
+                    raise MangaFileDownloadError(
+                        "FILE_MISSING", f"章节PDF不存在: {candidate.name}"
+                    )
+                # zip 已存储的 jpg 无需再压缩，统一 ZIP_STORED 直存
+                safe_chapter_title = sanitize_filename(
+                    chapter_file.chapter_title or chapter_file.photo_id or ""
+                )
+                entry_name = (
+                    f"{manga.id}-c{index}"
+                    + (f"-{safe_chapter_title}" if safe_chapter_title else "")
+                    + ".pdf"
+                )
+                archive.write(candidate, arcname=entry_name)
+        return (
+            zip_path,
+            f"{manga.id}-{safe_title}-章节.zip",
+            True,
+        )
 
     def _resolve_pdf_path(self, relative_path: str) -> Path:
         """统一校验登记路径；允许缺失文件供删除流程清理遗留记录。"""

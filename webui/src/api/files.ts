@@ -13,6 +13,15 @@ export function fileDownloadUrl(fileId: number): string {
   return `/api/v1/files/${fileId}/content`
 }
 
+/** 整本导出地址：默认合并 PDF；zip=true 时导出全部章节 PDF 压缩包。 */
+export function mangaExportUrl(mangaId: string, format: 'pdf' | 'zip' = 'pdf', chapters?: number[]): string {
+  const params = new URLSearchParams({ format })
+  if (chapters && chapters.length > 0) {
+    params.set('chapters', chapters.join(','))
+  }
+  return `/api/v1/mangas/${mangaId}/export?${params.toString()}`
+}
+
 /** 漫画首页缩略图地址；非图片型 PDF 返回 404。 */
 export function fileCoverUrl(fileId: number): string {
   return `/api/v1/files/${fileId}/cover`

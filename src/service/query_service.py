@@ -95,6 +95,10 @@ class MangaFileResult:
     file_size_bytes: int
     page_count: int
     status: str
+    # 章节化字段：chapter_index 0 表示旧整本合并文件，章节从 1 开始
+    chapter_index: int = 0
+    chapter_title: Optional[str] = None
+    photo_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +121,9 @@ class MangaResult:  # pylint: disable=too-many-instance-attributes
     remote_metadata: Optional[Dict[str, Any]] = None
     # 漫画所在的本地自定义文件夹 ID 列表（详情接口返回，列表接口不填）
     folder_ids: tuple[int, ...] = ()
+    # 整本汇总进度：就绪章节数（整本记录计为 1）与已读完章节数
+    ready_chapter_count: int = 0
+    chapters_read: int = 0
 
 
 @dataclass(frozen=True)
@@ -168,7 +175,7 @@ class MangaQueryService:
             else FolderRepository(manga_repository.db_manager)
         )
 
-    def _to_result(self, manga: Manga) -> MangaResult:
+    def _to_result(self, manga: Manga, chapters_read: int = 0) -> MangaResult:
         return MangaResult(
             id=manga.id,
             title=manga.title,
@@ -182,7 +189,18 @@ class MangaQueryService:
             updated_at=manga.updated_at,
             tags=tuple(self.tag_repository.list_for_manga(manga.id)),
             files=tuple(self._file_to_result(item) for item in manga.files),
+            ready_chapter_count=self._ready_chapter_count(manga),
+            chapters_read=chapters_read,
         )
+
+    @staticmethod
+    def _ready_chapter_count(manga: Manga) -> int:
+        """统计就绪章节数：正章节计数；仅整本记录时计为 1。"""
+        ready_files = [f for f in manga.files if f.status == "ready"]
+        chapter_count = len([f for f in ready_files if f.chapter_index > 0])
+        if chapter_count > 0:
+            return chapter_count
+        return 1 if ready_files else 0
 
     @staticmethod
     def _file_to_result(manga_file: MangaFile) -> MangaFileResult:
@@ -192,6 +210,9 @@ class MangaQueryService:
             file_size_bytes=manga_file.file_size_bytes,
             page_count=manga_file.page_count,
             status=manga_file.status,
+            chapter_index=manga_file.chapter_index,
+            chapter_title=manga_file.chapter_title,
+            photo_id=manga_file.photo_id,
         )
 
     def list(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -230,10 +251,11 @@ class MangaQueryService:
             "web_admin", str(admin_id), manga_ids
         )
         blacklisted_ids = self.blacklist_repository.ids_for_mangas(manga_ids)
+        read_counts = self.manga_repository.reading_summary_for_mangas(manga_ids)
         return PageResult(
             items=tuple(
                 replace(
-                    self._to_result(manga),
+                    self._to_result(manga, read_counts.get(manga.id, 0)),
                     is_favorite=manga.id in favorite_ids,
                     is_blacklisted=manga.id in blacklisted_ids,
                 )
@@ -250,8 +272,9 @@ class MangaQueryService:
         manga = self.manga_repository.get(manga_id, include_deleted=True)
         if manga is None:
             return None
+        read_counts = self.manga_repository.reading_summary_for_mangas([manga_id])
         return replace(
-            self._to_result(manga),
+            self._to_result(manga, read_counts.get(manga_id, 0)),
             is_favorite=self.favorite_repository.get(
                 "web_admin", str(admin_id), manga_id
             )

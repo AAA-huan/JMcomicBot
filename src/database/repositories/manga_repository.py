@@ -666,6 +666,37 @@ class MangaRepository(BaseRepository):  # pylint: disable=too-many-public-method
         """判断漫画是否已下载且本地 PDF 文件实际存在。"""
         return self.are_downloaded([manga_id]).get(manga_id, False)
 
+    def reading_summary_for_mangas(self, manga_ids: List[str]) -> Dict[str, int]:
+        """按漫画统计已读完章节数（一次 JOIN 查询，供列表页聚合）
+
+        已读完判定：文件就绪、页数大于 0 且阅读进度页码达到文件总页数。
+        整本记录（chapter_index=0）按其自身进度计入 0 或 1。
+
+        Returns:
+            Dict[str, int]: 漫画ID → 已读完章节数；无进度的漫画不在结果中
+        """
+        if not manga_ids:
+            return {}
+        with self._get_session() as session:
+            rows = session.execute(
+                select(
+                    MangaFile.manga_id,
+                    func.count(),  # pylint: disable=not-callable
+                )
+                .join(
+                    ReadingProgress,
+                    ReadingProgress.manga_file_id == MangaFile.id,
+                )
+                .where(
+                    MangaFile.manga_id.in_(manga_ids),
+                    MangaFile.status == "ready",
+                    MangaFile.page_count > 0,
+                    ReadingProgress.page_number >= MangaFile.page_count,
+                )
+                .group_by(MangaFile.manga_id)
+            ).all()
+        return {manga_id: int(count) for manga_id, count in rows}
+
     def are_downloaded(self, manga_ids: List[str]) -> Dict[str, bool]:
         """批量判断漫画是否已下载，文件记录必须为 ready 且路径实际存在。
 

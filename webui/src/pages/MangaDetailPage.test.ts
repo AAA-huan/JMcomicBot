@@ -75,6 +75,9 @@ function mangaFixture(): Manga {
         file_size_bytes: 1024,
         page_count: 20,
         status: 'ready',
+        chapter_index: 0,
+        chapter_title: null,
+        photo_id: null,
       },
     ],
   }
@@ -114,15 +117,18 @@ it('操作按钮无前置空白，小尺寸平铺并保留换行兜底', async (
   )
 
   const buttons = actions.findAllComponents(VBtn)
-  // 拉黑之后新增「加入文件夹」菜单按钮
-  expect(buttons).toHaveLength(7)
+  // 整本记录无未读章节时显示「重新阅读」；导出按钮组（合并PDF/章节zip）
+  expect(buttons).toHaveLength(10)
   expect(buttons[0].text()).toBe('编辑元数据')
   expect(buttons[1].text()).toBe('查询同作者')
-  expect(buttons[2].text()).toBe('请求下载')
-  expect(buttons[3].text()).toBe('收藏')
-  expect(buttons[4].text()).toBe('拉黑')
-  expect(buttons[5].text()).toBe('加入文件夹')
-  expect(buttons[6].text()).toBe('删除漫画')
+  expect(buttons[2].text()).toBe('继续阅读')
+  expect(buttons[3].text()).toBe('下载合并PDF')
+  expect(buttons[4].text()).toBe('章节zip')
+  expect(buttons[5].text()).toBe('请求下载')
+  expect(buttons[6].text()).toBe('收藏')
+  expect(buttons[7].text()).toBe('拉黑')
+  expect(buttons[8].text()).toBe('加入文件夹')
+  expect(buttons[9].text()).toBe('删除漫画')
   for (const button of buttons) {
     expect(button.props('size')).toBe('small')
     expect(button.props('density')).toBe('comfortable')

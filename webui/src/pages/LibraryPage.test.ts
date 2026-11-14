@@ -87,6 +87,9 @@ function mangaFixture(id: string, title: string): Manga {
         file_size_bytes: 1024,
         page_count: 10,
         status: 'ready',
+        chapter_index: 0,
+        chapter_title: null,
+        photo_id: null,
       },
     ],
   }
@@ -144,12 +147,12 @@ describe('LibraryPage', () => {
     )
     expect(wrapper.text()).toContain('测试漫画')
     expect(wrapper.text()).toContain('共 2 条')
-    // 行内下载按钮指向 PDF 文件接口，而不是重新创建下载任务
+    // 行内下载按钮指向整本导出接口（合并 PDF），而不是重新创建下载任务
     expect(
-      wrapper.find('a[href="/api/v1/files/100/content"]').exists(),
+      wrapper.find('a[href="/api/v1/mangas/100/export?format=pdf"]').exists(),
     ).toBe(true)
     expect(
-      wrapper.find('a[href="/api/v1/files/200/content"]').exists(),
+      wrapper.find('a[href="/api/v1/mangas/200/export?format=pdf"]').exists(),
     ).toBe(true)
   })
 
