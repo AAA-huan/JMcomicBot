@@ -5,7 +5,13 @@ import { useDisplay } from 'vuetify'
 
 import { errorMessage } from '@/api/client'
 import { setFavorite } from '@/api/favorites'
-import { fileDownloadUrl, getReadingProgress, mangaExportUrl } from '@/api/files'
+import {
+  fileDownloadUrl,
+  getReadingProgress,
+  mangaExportUrl,
+  resetReadingProgress,
+  updateReadingProgress,
+} from '@/api/files'
 import {
   addFolderMangas,
   createFolder,
@@ -324,6 +330,47 @@ function readerLabel(file: MangaFile): string {
   }
   if (progress.page_number >= progress.page_count) return '重新阅读'
   return `继续阅读 ${progress.page_number}/${progress.page_count}`
+}
+
+/** 章节是否已读完（进度到达最后一页）。 */
+function isFileRead(file: MangaFile): boolean {
+  const progress = progressByFile[file.id]
+  return Boolean(
+    progress &&
+      progress.updated_at !== null &&
+      progress.page_count > 0 &&
+      progress.page_number >= progress.page_count,
+  )
+}
+
+/** 标记按钮文案：未读显示标记已读，已读显示标记未读。 */
+function readStatusLabel(file: MangaFile): string {
+  return isFileRead(file) ? '标记未读' : '标记已读'
+}
+
+const markBusy = ref(false)
+
+/** 标记已读（进度写最后一页）/标记未读（删除进度记录），操作后刷新汇总。 */
+async function toggleReadStatus(file: MangaFile): Promise<void> {
+  if (markBusy.value) return
+  markBusy.value = true
+  try {
+    if (isFileRead(file)) {
+      await resetReadingProgress(file.id)
+      toast.success('已标记为未读')
+    } else if (file.page_count > 0) {
+      await updateReadingProgress(file.id, file.page_count, file.page_count)
+      toast.success('已标记为已读')
+    } else {
+      toast.error('该文件页数未知，无法标记已读')
+      return
+    }
+    await load()
+  } catch (err) {
+    toast.error(errorMessage(err))
+  } finally {
+    markBusy.value = false
+  }
 }
 
 function openEdit(): void {
@@ -927,6 +974,16 @@ onMounted(load)
                       {{ readerLabel(file) }}
                     </v-btn>
                     <v-btn
+                      variant="text"
+                      size="small"
+                      :prepend-icon="isFileRead(file) ? 'mdi-book-remove-outline' : 'mdi-book-check-outline'"
+                      :loading="markBusy"
+                      :aria-label="readStatusLabel(file)"
+                      @click="toggleReadStatus(file)"
+                    >
+                      {{ readStatusLabel(file) }}
+                    </v-btn>
+                    <v-btn
                       icon="mdi-file-download-outline"
                       size="small"
                       variant="text"
@@ -994,6 +1051,14 @@ onMounted(load)
                     variant="text"
                     :aria-label="readerLabel(file)"
                     @click="openReader(file)"
+                  />
+                  <v-btn
+                    :icon="isFileRead(file) ? 'mdi-book-remove-outline' : 'mdi-book-check-outline'"
+                    size="small"
+                    variant="text"
+                    :loading="markBusy"
+                    :aria-label="readStatusLabel(file)"
+                    @click="toggleReadStatus(file)"
                   />
                   <v-btn
                     icon="mdi-file-download-outline"

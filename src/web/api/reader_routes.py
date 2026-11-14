@@ -25,6 +25,7 @@ class ReadingSettingUpdateRequest(BaseModel):
     reverse_click: Optional[bool] = None
     dark_background: Optional[bool] = None
     prefetch_pages: Optional[int] = None
+    auto_next_chapter: Optional[bool] = None
 
 
 def _setting_payload(setting: ReadingSetting) -> dict[str, object]:
@@ -37,6 +38,7 @@ def _setting_payload(setting: ReadingSetting) -> dict[str, object]:
         "reverse_click": setting.reverse_click,
         "dark_background": setting.dark_background,
         "prefetch_pages": setting.prefetch_pages,
+        "auto_next_chapter": setting.auto_next_chapter,
         "updated_at": updated_at,
     }
 

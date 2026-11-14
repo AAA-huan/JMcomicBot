@@ -27,6 +27,12 @@ const props = defineProps<{
   progressState: ProgressSyncState
   progressLoadFailed?: boolean
   disabled?: boolean
+  /** 是否存在上一章（无跨章节序列或处于第一章时为 false）。 */
+  hasPrevChapter?: boolean
+  /** 是否存在下一章（最后一章为 false）。 */
+  hasNextChapter?: boolean
+  /** 读完当前章自动进入下一章开关。 */
+  autoNextChapter?: boolean
   /** 菜单挂载点；全屏时挂到阅读器根节点，避免弹层被留在全屏元素之外。 */
   menuAttach?: HTMLElement | string
 }>()
@@ -39,12 +45,15 @@ const emit = defineEmits<{
   (event: 'update:click-to-turn', clickToTurn: boolean): void
   (event: 'update:reverse-click', reverseClick: boolean): void
   (event: 'update:prefetch-pages', prefetchPages: number): void
+  (event: 'update:auto-next-chapter', value: boolean): void
   (event: 'update:zoomMode', mode: ZoomMode): void
   (event: 'zoom-percent', percent: number): void
   (event: 'update:dark', dark: boolean): void
   (event: 'toggle-fullscreen'): void
   (event: 'retry-progress'): void
   (event: 'reload-progress'): void
+  (event: 'prev-chapter'): void
+  (event: 'next-chapter'): void
 }>()
 
 interface ModeOption {
@@ -115,6 +124,10 @@ function setPrefetchPages(value: unknown): void {
   emit('update:prefetch-pages', Number(value))
 }
 
+function setAutoNextChapter(value: unknown): void {
+  emit('update:auto-next-chapter', Boolean(value))
+}
+
 function selectZoom(mode: ZoomMode): void {
   emit('update:zoomMode', mode)
   menuOpen.value = false
@@ -143,6 +156,17 @@ function zoomLabel(): string {
     />
 
     <div class="d-flex align-center ga-1 ml-1">
+      <!-- 跨章节导航：边界禁用；无序列时隐藏 -->
+      <v-btn
+        v-if="hasPrevChapter !== undefined || hasNextChapter !== undefined"
+        icon="mdi-chevron-left-circle-outline"
+        variant="text"
+        size="small"
+        :disabled="!hasPrevChapter || disabled"
+        aria-label="上一章"
+        title="上一章"
+        @click="emit('prev-chapter')"
+      />
       <v-text-field
         v-model="pageInput"
         class="reader-page-input"
@@ -157,6 +181,16 @@ function zoomLabel(): string {
         @blur="submitPage"
       />
       <span class="text-body-2 text-medium-emphasis text-no-wrap">/ {{ pageCount }}</span>
+      <v-btn
+        v-if="hasPrevChapter !== undefined || hasNextChapter !== undefined"
+        icon="mdi-chevron-right-circle-outline"
+        variant="text"
+        size="small"
+        :disabled="!hasNextChapter || disabled"
+        aria-label="下一章"
+        title="下一章"
+        @click="emit('next-chapter')"
+      />
     </div>
 
     <!-- 进度状态：读取/写入失败都必须可见并可重试 -->
@@ -311,6 +345,14 @@ function zoomLabel(): string {
               hide-details
               @update:model-value="emit('update:dark', Boolean($event))"
             />
+            <v-switch
+              :model-value="autoNextChapter"
+              label="读完自动下一章"
+              color="primary"
+              density="compact"
+              hide-details
+              @update:model-value="setAutoNextChapter"
+            />
             <v-select
               :model-value="prefetchPages"
               :items="PREFETCH_ITEMS"
@@ -397,6 +439,14 @@ function zoomLabel(): string {
             density="compact"
             hide-details
             @update:model-value="emit('update:dark', Boolean($event))"
+          />
+          <v-switch
+            :model-value="autoNextChapter"
+            label="读完自动下一章"
+            color="primary"
+            density="compact"
+            hide-details
+            @update:model-value="setAutoNextChapter"
           />
           <v-select
             :model-value="prefetchPages"

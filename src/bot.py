@@ -298,6 +298,7 @@ class MangaBot:  # pylint: disable=too-many-instance-attributes
         self.reading_progress_service = ReadingProgressService(
             self.reading_progress_repo,
             self.manga_repo,
+            audit_repository=self.audit_event_repo,
         )
         # 阅读设置服务：设置页与阅读器工具栏共用，按管理员账户保存一份
         self.reading_setting_service = ReadingSettingService(

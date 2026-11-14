@@ -99,6 +99,49 @@ class MangaService:
             raise MangaFileDownloadError("FILE_MISSING", "文件不存在")
         return candidate, manga_file.display_name or candidate.name
 
+    def resolve_chapter_sequence(self, file_id: int) -> Dict[str, Any]:
+        """解析同漫画跨章节阅读序列（ready 章节按 chapter_index 升序）
+
+        当前文件所属漫画只有整本记录（chapter_index=0）时序列仅含自身，
+        无上一章/下一章；章节化布局返回全部就绪章节。
+
+        Raises:
+            MangaFileDownloadError: FILE_NOT_FOUND 文件记录不存在。
+        """
+        manga_file = self.manga_repository.get_file(file_id)
+        if manga_file is None:
+            raise MangaFileDownloadError("FILE_NOT_FOUND", "未找到指定文件")
+        manga = self.manga_repository.get(manga_file.manga_id)
+        if manga is None:
+            raise MangaFileDownloadError("FILE_NOT_FOUND", "未找到指定文件")
+        ready_files = sorted(
+            (f for f in manga.files if f.status == "ready" and f.relative_path),
+            key=lambda f: f.chapter_index,
+        )
+        # 整本记录无跨章节序列；章节文件则取全部就绪正章节
+        sequence_files = (
+            [f for f in ready_files if f.chapter_index > 0]
+            if manga_file.chapter_index > 0
+            else [manga_file]
+        )
+        chapters = [
+            {
+                "file_id": f.id,
+                "chapter_index": f.chapter_index,
+                "chapter_title": f.chapter_title,
+            }
+            for f in sequence_files
+        ]
+        current_index = next(
+            (i for i, f in enumerate(sequence_files) if f.id == file_id), 0
+        )
+        return {
+            "manga_id": manga.id,
+            "manga_title": manga.title,
+            "current_index": current_index,
+            "chapters": chapters,
+        }
+
     def resolve_send_files(self, manga_id: str) -> SendFileResolution:
         """解析 QQ 发送命令的文件来源（DB 驱动，按章节序号排序）
 

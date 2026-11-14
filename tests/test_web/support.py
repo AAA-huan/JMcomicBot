@@ -419,7 +419,7 @@ def build_web_context(  # pylint: disable=too-many-locals
             download_root=str(download_root),
         ),
         reading_progress_service=ReadingProgressService(
-            ReadingProgressRepository(db_manager), manga_repo
+            ReadingProgressRepository(db_manager), manga_repo, audit_repo
         ),
         reading_setting_service=ReadingSettingService(
             ReadingSettingRepository(db_manager), audit_repo

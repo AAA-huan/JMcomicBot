@@ -1,4 +1,4 @@
-"""阅读器偏好设置应用服务，统一校验并持久化六项配置。"""
+"""阅读器偏好设置应用服务，统一校验并持久化七项配置。"""
 
 from typing import Any, Dict, Optional
 
@@ -15,6 +15,7 @@ _SETTING_FIELDS = (
     "reverse_click",
     "dark_background",
     "prefetch_pages",
+    "auto_next_chapter",
 )
 
 
@@ -43,7 +44,7 @@ class ReadingSettingService:
         payload: Dict[str, Any],
         context: Optional[OperationContext] = None,
     ) -> ReadingSetting:
-        """整体更新六项配置，未传字段保留原值，并写入审计。
+        """整体更新全部配置项，未传字段保留原值，并写入审计。
 
         Raises:
             ValueError: 字段未知、类型非法、模式非法、预加载页数越界或
@@ -82,6 +83,7 @@ class ReadingSettingService:
             reverse_click=merged["reverse_click"],
             dark_background=merged["dark_background"],
             prefetch_pages=merged["prefetch_pages"],
+            auto_next_chapter=merged["auto_next_chapter"],
         )
         operation_context = context or OperationContext.system()
         self.audit_repository.record(
@@ -114,6 +116,7 @@ class ReadingSettingService:
             reverse_click=False,
             dark_background=False,
             prefetch_pages=1,
+            auto_next_chapter=True,
             updated_at=utc_now(),
         )
 

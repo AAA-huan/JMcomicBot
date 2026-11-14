@@ -41,6 +41,31 @@ export function getReadingProgress(fileId: number): Promise<ReadingProgress> {
   return apiRequest<ReadingProgress>(`/files/${fileId}/progress`)
 }
 
+/** 标记未读：删除该文件的阅读进度记录。 */
+export function resetReadingProgress(fileId: number): Promise<void> {
+  return apiRequest(`/files/${fileId}/progress`, { method: 'DELETE' })
+}
+
+/** 跨章节阅读序列中的单个章节。 */
+export interface ChapterSequenceItem {
+  file_id: number
+  chapter_index: number
+  chapter_title: string | null
+}
+
+/** 同漫画的就绪章节阅读序列；整本记录时序列仅含自身。 */
+export interface ChapterSequence {
+  manga_id: string
+  manga_title: string
+  current_index: number
+  chapters: ChapterSequenceItem[]
+}
+
+/** 获取当前文件的跨章节阅读序列（上一章/下一章导航）。 */
+export function getChapterSequence(fileId: number): Promise<ChapterSequence> {
+  return apiRequest<ChapterSequence>(`/files/${fileId}/chapter-sequence`)
+}
+
 export function updateReadingProgress(
   fileId: number,
   pageNumber: number,

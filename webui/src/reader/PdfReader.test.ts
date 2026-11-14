@@ -91,6 +91,7 @@ const DEFAULT_SETTINGS: ReadingSettings = {
   reverse_click: false,
   dark_background: false,
   prefetch_pages: 1,
+  auto_next_chapter: true,
   updated_at: '2026-01-01T00:00:00Z',
 }
 

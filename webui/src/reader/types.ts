@@ -35,6 +35,8 @@ export interface ReadingSettings {
   reverse_click: boolean
   dark_background: boolean
   prefetch_pages: number
+  /** 读完当前章自动进入下一章（章节化布局生效）。 */
+  auto_next_chapter: boolean
   updated_at: string | null
 }
 
@@ -46,6 +48,7 @@ export interface ReadingSettingUpdate {
   reverse_click?: boolean
   dark_background?: boolean
   prefetch_pages?: number
+  auto_next_chapter?: boolean
 }
 
 /** 普通/日漫模式使用水平轴向，滚动模式使用垂直轴向。 */
