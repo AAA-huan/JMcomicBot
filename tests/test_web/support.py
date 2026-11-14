@@ -35,6 +35,7 @@ from src.database.repositories import (
 )
 from src.permission.manager import PermissionManager
 from src.service import (
+    ChapterizeService,
     DataMigrationService,
     DownloadQueueService,
     MangaBlacklistService,
@@ -343,6 +344,12 @@ def build_web_context(  # pylint: disable=too-many-locals
     manga_service_holder["service"] = manga_service
 
     dependencies = WebDependencies(
+        chapterize_service=ChapterizeService(
+            manga_repository=manga_repo,
+            audit_repository=audit_repo,
+            operation_task_service=task_service,
+            download_root=str(download_root),
+        ),
         auth_service=WebAuthService(
             WebAdminRepository(db_manager),
             WebSessionRepository(db_manager),

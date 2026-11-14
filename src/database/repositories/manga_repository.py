@@ -4,7 +4,7 @@
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import Integer, Select, cast, delete, func, or_, select
 from sqlalchemy.orm import selectinload
@@ -855,6 +855,60 @@ class MangaRepository(BaseRepository):  # pylint: disable=too-many-public-method
             )
             session.commit()
             return result.rowcount or 0
+
+    def list_whole_ready_files(self) -> List[Tuple[Manga, MangaFile]]:
+        """查询全部整本合并记录（chapter_index=0 且 ready）及其漫画
+
+        供章节化拆分工具枚举候选；排除已删除漫画。
+
+        Returns:
+            List[Tuple[Manga, MangaFile]]: (漫画, 整本文件记录) 列表，按漫画ID升序
+        """
+        with self._get_session() as session:
+            rows = session.execute(
+                select(Manga, MangaFile)
+                .join(MangaFile, MangaFile.manga_id == Manga.id)
+                .where(
+                    MangaFile.chapter_index == 0,
+                    MangaFile.status == "ready",
+                    Manga.status != "deleted",
+                )
+                .order_by(Manga.id)
+            ).all()
+        return list(rows)
+
+    def delete_file(self, file_id: int) -> bool:
+        """删除单条文件记录（阅读进度由数据库外键级联清理）
+
+        Args:
+            file_id: 文件记录ID
+
+        Returns:
+            bool: 是否删除了记录
+        """
+        with self._get_session() as session:
+            manga_file = session.get(MangaFile, file_id)
+            if manga_file is None:
+                return False
+            session.delete(manga_file)
+            session.commit()
+            return True
+
+    def refresh_page_count(self, manga_id: str) -> None:
+        """把漫画总页数同步为全部就绪文件页数之和
+
+        章节化拆分删除整本记录后调用，剔除整本页数的重复计入。
+
+        Raises:
+            ValueError: 漫画记录不存在
+        """
+        with self._get_session() as session:
+            manga = session.get(Manga, manga_id)
+            if manga is None:
+                raise ValueError(f"漫画记录不存在: {manga_id}")
+            manga.page_count = self._sum_ready_page_counts(session, manga_id)
+            manga.updated_at = utc_now()
+            session.commit()
 
     def count(self) -> int:
         """统计有效漫画记录总数，不包含仅供查询的已删除元数据。"""

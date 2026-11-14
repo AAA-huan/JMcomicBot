@@ -42,6 +42,7 @@ from src.message.manager import MessageManager
 from src.permission.manager import PermissionManager
 from src.platform.compatibility import PlatformChecker
 from src.service import (
+    ChapterizeService,
     CleanupService,
     DataMigrationService,
     DownloadQueueService,
@@ -287,6 +288,14 @@ class MangaBot:  # pylint: disable=too-many-instance-attributes
                 self.config_manager.config_dict["BLACKLIST_DELETE_BINDING"]
             ),
         )
+        # 章节化拆分服务：旧整本合并 PDF 按页区间切分为章节 PDF（维护页入口）
+        self.chapterize_service = ChapterizeService(
+            manga_repository=self.manga_repo,
+            audit_repository=self.audit_event_repo,
+            operation_task_service=self.operation_task_service,
+            download_root=str(self.config_manager.config_dict["MANGA_DOWNLOAD_PATH"]),
+            download_conflict_checker=self.download_manager.is_download_active,
+        )
         # 检查更新服务：远程章节对比与缺失章节同步，远程请求使用独立客户端
         self.manga_update_service = MangaUpdateService(
             manga_repository=self.manga_repo,
@@ -449,6 +458,7 @@ class MangaBot:  # pylint: disable=too-many-instance-attributes
                 app=create_web_app(
                     WebDependencies(
                         auth_service=self.web_auth_service,
+                        chapterize_service=self.chapterize_service,
                         manga_query_service=self.manga_query_service,
                         task_query_service=self.task_query_service,
                         system_service=self.system_service,

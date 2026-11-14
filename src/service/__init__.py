@@ -1,5 +1,6 @@
 """应用服务层，协调文件系统、仓储和跨表业务流程。"""
 
+from src.service.chapterize_service import ChapterizeService
 from src.service.cleanup_service import CleanupService
 from src.service.contracts import DownloadNotifier, DownloadService, TaskService
 from src.service.data_migration_service import DataImportError, DataMigrationService
@@ -49,6 +50,7 @@ __all__ = [
     "BlacklistOutcome",
     "CachedGroup",
     "CachedUser",
+    "ChapterizeService",
     "CleanupService",
     "DataExportResult",
     "DataImportError",

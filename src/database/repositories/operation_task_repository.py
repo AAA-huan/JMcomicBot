@@ -57,6 +57,8 @@ _TASK_EVENT_METADATA_KEYS = {
     "delete_task_id",
     "duration_ms",
     "failed_count",
+    "skipped_count",
+    "succeeded_count",
     "file_count",
     "missing_count",
     "new_count",
@@ -64,7 +66,6 @@ _TASK_EVENT_METADATA_KEYS = {
     "previous_status",
     "reason",
     "retry_count",
-    "succeeded_count",
     "updated_count",
 }
 _TASK_SUMMARIES = {

@@ -38,6 +38,30 @@ def build_remote_metadata(album: Any) -> Dict[str, Any]:
     }
 
 
+def fetch_chapter_page_counts(client: Any, chapters: List[Dict[str, Any]]) -> List[str]:
+    """逐章查询远程页数，写入各章节的 page_count 字段
+
+    Args:
+        client: jmcomic 客户端（可复用扫描或拆分服务的连接）
+        chapters: 站点快照的章节列表（含 id 字段），就地补充 page_count
+
+    Returns:
+        List[str]: 查询失败的章节错误描述；空列表表示全部成功
+    """
+    import jmcomic  # pylint: disable=import-outside-toplevel
+
+    errors: List[str] = []
+    for chapter in chapters:
+        try:
+            photo = client.get_photo_detail(
+                chapter["id"], fetch_album=False, fetch_scramble_id=False
+            )
+            chapter["page_count"] = len(photo)
+        except jmcomic.JmcomicException as error:
+            errors.append(f"章节 {chapter['id']} 查询失败: {error}")
+    return errors
+
+
 def enrich_entries(
     entries: List["MangaScanEntry"],
     option: Optional[Any],
@@ -70,15 +94,9 @@ def enrich_entries(
         succeeded += 1
         if not check_chapters:
             continue
-        for chapter in chapters:
-            try:
-                photo = client.get_photo_detail(
-                    chapter["id"], fetch_album=False, fetch_scramble_id=False
-                )
-                chapter["page_count"] = len(photo)
-            except jmcomic.JmcomicException as error:
-                entry.chapter_errors += 1
-                entry.warnings.append(f"章节 {chapter['id']} 查询失败: {error}")
+        chapter_errors = fetch_chapter_page_counts(client, chapters)
+        entry.chapter_errors += len(chapter_errors)
+        entry.warnings.extend(chapter_errors)
         if entry.chapter_errors == 0:
             total = sum(chapter["page_count"] for chapter in chapters)
             entry.remote_metadata["chapter_page_count"] = total

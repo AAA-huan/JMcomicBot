@@ -64,6 +64,8 @@ _AUDIT_METADATA_KEYS = {
     "retry_count",
     "schema_revision",
     "scope",
+    "skipped_count",
+    "succeeded_count",
     "updated_count",
 }
 
