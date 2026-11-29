@@ -137,6 +137,66 @@ def test_failed_download_returns_persisted_result(
     ]
 
 
+def test_succeed_persists_chapter_metadata_to_events_and_audit(
+    operation_task_service, task_event_repo, audit_event_repo
+):
+    """下载完成元数据（章节数/同步模式）应完整落库任务事件与审计。
+
+    回归覆盖：章节化改造曾漏补任务事件白名单，succeed 携带 chapter_count
+    时事件写入抛错，任务已置 succeeded 导致事件与审计双双缺失。
+    """
+    context = OperationContext.qq("10001", "20001")
+    task = operation_task_service.create("download", context, manga_id="700")
+    operation_task_service.start(task.id, "downloading")
+
+    operation_task_service.succeed(
+        task.id,
+        metadata={"mode": "sync_missing", "chapter_count": 3, "page_count": 120},
+        context=context,
+    )
+
+    events = task_event_repo.list(task.id)
+    assert events[-1].event_type == "download.completed"
+    assert json.loads(events[-1].metadata_json) == {
+        "mode": "sync_missing",
+        "chapter_count": 3,
+        "page_count": 120,
+    }
+    audit_events = audit_event_repo.list()
+    assert any(
+        event.event_type == "download.completed"
+        and event.metadata_json is not None
+        and json.loads(event.metadata_json)["chapter_count"] == 3
+        for event in audit_events
+    )
+
+
+def test_event_metadata_failure_keeps_task_recoverable(
+    operation_task_service, operation_task_repo, task_event_repo
+):
+    """完成事件元数据校验失败时任务保持运行态，可由 fail 正常收尾。
+
+    回归覆盖：修复前 succeed 先置终态 succeeded、后写事件抛错，导致
+    fail 收尾再抛"不允许任务状态从 succeeded 转换为 failed"。
+    """
+    context = OperationContext.qq("10001")
+    task = operation_task_service.create("download", context, manga_id="701")
+    operation_task_service.start(task.id, "downloading")
+
+    with pytest.raises(ValueError, match="未允许字段"):
+        operation_task_service.succeed(task.id, metadata={"traceback": "secret"})
+
+    stored = operation_task_repo.get(task.id)
+    assert stored.status == "running"
+    assert [event.event_type for event in task_event_repo.list(task.id)] == [
+        "download.requested",
+        "download.started",
+    ]
+    # 修复前此处抛"succeeded 转换为 failed"；修复后正常收尾
+    operation_task_service.fail(task.id, "download_failed", "ValueError")
+    assert operation_task_repo.get(task.id).status == "failed"
+
+
 def test_requeue_resets_terminal_fields_and_increments_attempt_on_restart(
     operation_task_service, operation_task_repo
 ):

@@ -55,6 +55,7 @@ _AUDIT_METADATA_KEYS = {
     "file_size_bytes",
     "manga_count",
     "missing_count",
+    "mode",
     "new_count",
     "page_count",
     "reason",
