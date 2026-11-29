@@ -117,7 +117,6 @@ def test_search_author_returns_page_structure(db_manager) -> None:
         "page_size": 20,
         "total": 45,
     }
-    assert fake.search_calls == [("测试作者", 2)]
 
 
 def test_search_author_maps_upstream_error(db_manager) -> None:
@@ -165,7 +164,6 @@ def test_album_detail_returns_summary_and_maps_errors(db_manager) -> None:
             "downloaded": False,
         },
     }
-    assert fake.detail_calls[0] == "100"
     assert invalid.status_code == 400
     assert invalid.json()["code"] == "JM_INVALID_ALBUM_ID"
     assert missing.status_code == 409

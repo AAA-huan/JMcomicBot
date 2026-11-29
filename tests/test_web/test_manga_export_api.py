@@ -8,12 +8,7 @@ from pypdf import PdfReader, PdfWriter
 from starlette.testclient import TestClient
 
 from src.database.repositories import AuditEventRepository, MangaRepository
-from tests.test_web.support import create_client_for, setup_and_login
-
-
-def _test_root(db_manager) -> Path:
-    """与 create_client_for 相同的临时根目录（db 目录的父目录）。"""
-    return Path(db_manager.db_dir).parent
+from tests.test_web.support import create_client_for, setup_and_login, test_root
 
 
 def _write_pdf(path: Path, pages: int) -> None:
@@ -73,7 +68,7 @@ def test_export_whole_record_returns_original_file(db_manager) -> None:
     client, context = create_client_for(db_manager)
     with client:
         setup_and_login(client)
-        _make_whole_manga(db_manager, _test_root(db_manager))
+        _make_whole_manga(db_manager, test_root(db_manager))
         response = _export(client, "200")
 
     assert response.status_code == 200
@@ -82,8 +77,8 @@ def test_export_whole_record_returns_original_file(db_manager) -> None:
     assert unquote(response.headers["content-disposition"]).endswith(
         "200-整本漫画(1章).pdf"
     )
-    assert not (_test_root(db_manager) / "temp-merge").exists() or not any(
-        (_test_root(db_manager) / "temp-merge").iterdir()
+    assert not (test_root(db_manager) / "temp-merge").exists() or not any(
+        (test_root(db_manager) / "temp-merge").iterdir()
     )
 
 
@@ -94,13 +89,13 @@ def test_export_pdf_merges_chapters_and_cleans_temp(db_manager) -> None:
     client, context = create_client_for(db_manager)
     with client:
         setup_and_login(client)
-        _make_chapter_manga(db_manager, _test_root(db_manager))
+        _make_chapter_manga(db_manager, test_root(db_manager))
         response = _export(client, "100")
 
     assert response.status_code == 200
     with PdfReader(io.BytesIO(response.content)) as reader:
         assert len(reader.pages) == 3
-    merged_dir = _test_root(db_manager) / "temp-merge"
+    merged_dir = test_root(db_manager) / "temp-merge"
     # 响应完成后临时合并文件已删除
     assert not merged_dir.exists() or not any(merged_dir.iterdir())
     assert "100-章节漫画(2章).pdf" in unquote(response.headers["content-disposition"])
@@ -111,7 +106,7 @@ def test_export_zip_contains_selected_chapters(db_manager) -> None:
     client, context = create_client_for(db_manager)
     with client:
         setup_and_login(client)
-        _make_chapter_manga(db_manager, _test_root(db_manager))
+        _make_chapter_manga(db_manager, test_root(db_manager))
         response = _export(client, "100", format="zip", chapters="1")
 
     assert response.status_code == 200
@@ -123,7 +118,7 @@ def test_export_zip_contains_selected_chapters(db_manager) -> None:
         names = archive.namelist()
     assert names == ["100-c1-第一章.pdf"]
 
-    merged_dir = _test_root(db_manager) / "temp-merge"
+    merged_dir = test_root(db_manager) / "temp-merge"
     assert not merged_dir.exists() or not any(merged_dir.iterdir())
 
 
@@ -132,7 +127,7 @@ def test_export_zip_defaults_to_all_ready_chapters(db_manager) -> None:
     client, _context = create_client_for(db_manager)
     with client:
         setup_and_login(client)
-        _make_chapter_manga(db_manager, _test_root(db_manager))
+        _make_chapter_manga(db_manager, test_root(db_manager))
         response = _export(client, "100", format="zip")
 
     assert response.status_code == 200
@@ -149,7 +144,7 @@ def test_export_zip_missing_chapter_returns_400(db_manager) -> None:
     client, _context = create_client_for(db_manager)
     with client:
         setup_and_login(client)
-        _make_chapter_manga(db_manager, _test_root(db_manager))
+        _make_chapter_manga(db_manager, test_root(db_manager))
         response = _export(client, "100", format="zip", chapters="1,5")
 
     assert response.status_code == 400
@@ -163,7 +158,7 @@ def test_export_favorited_manga_returns_409(db_manager) -> None:
     with client:
         setup_and_login(client)
         manga_repo = MangaRepository(
-            db_manager, download_root=str(_test_root(db_manager))
+            db_manager, download_root=str(test_root(db_manager))
         )
         manga_repo.upsert("300", "收藏漫画", "作者", 2, 0, status="favorited")
         response = _export(client, "300")
@@ -188,7 +183,7 @@ def test_export_writes_audit_event(db_manager) -> None:
     client, context = create_client_for(db_manager)
     with client:
         setup_and_login(client)
-        _make_chapter_manga(db_manager, _test_root(db_manager))
+        _make_chapter_manga(db_manager, test_root(db_manager))
         _export(client, "100", format="zip")
 
     events = AuditEventRepository(db_manager).list()

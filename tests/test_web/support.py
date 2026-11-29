@@ -553,3 +553,8 @@ def setup_and_login(client: TestClient) -> None:
 def csrf_headers(client: TestClient) -> dict[str, str]:
     """返回使用真实 CSRF Cookie 的请求头。"""
     return {"X-CSRF-Token": client.cookies["jmbot_csrf"]}
+
+
+def test_root(db_manager) -> Path:
+    """与 create_client_for 相同的临时根目录（db 目录的父目录）。"""
+    return Path(db_manager.db_dir).parent

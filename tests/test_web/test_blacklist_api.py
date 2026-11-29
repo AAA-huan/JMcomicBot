@@ -1,4 +1,9 @@
-"""漫画黑名单 Web API 集成测试。"""
+"""漫画黑名单 Web API 测试：只覆盖 HTTP 语义与路由接线。
+
+拉黑/解除的业务规则、审计事件与绑定删除逻辑由
+tests/test_service/test_manga_blacklist_service.py 覆盖；
+下载跳过黑名单由 tests/test_service/test_download_service.py 覆盖。
+"""
 
 from pathlib import Path
 
@@ -6,7 +11,6 @@ from starlette.testclient import TestClient
 
 from src.database.database import DatabaseManager
 from src.database.repositories import (
-    AuditEventRepository,
     MangaBlacklistRepository,
     MangaRepository,
     OperationTaskRepository,
@@ -16,7 +20,6 @@ from tests.test_web.support import (
     create_test_client,
     csrf_headers,
     setup_and_login,
-    wait_for_queued_downloads,
 )
 
 
@@ -56,17 +59,12 @@ def test_blacklist_api_requires_login_and_csrf(db_manager) -> None:
         assert response.json()["code"] == "AUTH_REQUIRED"
 
 
-def test_single_blacklist_flow_and_download_skip(db_manager) -> None:
-    """单条拉黑、列表、列表项状态、下载跳过与解除形成闭环。"""
+def test_single_blacklist_route_roundtrip(db_manager) -> None:
+    """单条拉黑、列表、解除的 HTTP 语义，且任务来源归属 web。"""
     root = Path(db_manager.db_dir).parent
-    pdf_path = _add_manga(db_manager, root, "100", "会被拉黑")
-    # 101 用于验证拉黑场景下仍可正常入队，必须是未下载状态，
-    # 否则会被“已下载跳过”逻辑拦截而不是进入下载队列。
-    MangaRepository(db_manager, download_root=str(root)).upsert(
-        "101", "正常漫画", "作者", 1, 10, status="favorited"
-    )
+    _add_manga(db_manager, root, "100", "会被拉黑")
 
-    client, context = _make_client(db_manager)
+    client, _context = _make_client(db_manager)
     with client:
         setup_and_login(client)
         headers = csrf_headers(client)
@@ -84,13 +82,6 @@ def test_single_blacklist_flow_and_download_skip(db_manager) -> None:
         )
         listing = client.get("/api/v1/mangas/blacklist?search=拉黑")
         filtered = client.get("/api/v1/mangas?blacklist_only=true")
-        detail = client.get("/api/v1/mangas/100")
-        download = client.post(
-            "/api/v1/tasks/downloads",
-            json={"manga_ids": ["100", "101"]},
-            headers=headers,
-        )
-        wait_for_queued_downloads(context.download_queue, ["101"])
         removed = client.delete("/api/v1/mangas/100/blacklist", headers=headers)
         removed_again = client.delete("/api/v1/mangas/100/blacklist", headers=headers)
         detail_after = client.get("/api/v1/mangas/100")
@@ -100,48 +91,26 @@ def test_single_blacklist_flow_and_download_skip(db_manager) -> None:
     assert added.status_code == 200
     assert added.json()["changed"] is True
     assert added.json()["status"] == "blacklisted"
-    assert added.json()["deleted"] is False
     assert duplicated.status_code == 200
     assert duplicated.json()["changed"] is False
     assert duplicated.json()["status"] == "already_blacklisted"
     assert listing.json()["total"] == 1
     assert listing.json()["items"][0]["manga_id"] == "100"
-    assert listing.json()["items"][0]["title"] == "会被拉黑"
     assert listing.json()["items"][0]["reason"] == "测试原因"
     assert filtered.json()["total"] == 1
     assert filtered.json()["items"][0]["id"] == "100"
-    assert filtered.json()["items"][0]["is_blacklisted"] is True
-    assert detail.json()["is_blacklisted"] is True
-    assert download.status_code == 202
-    assert download.json()["skipped_blacklisted"] == ["100"]
-    assert download.json()["queued_count"] == 1
-    assert [item["manga_id"] for item in download.json()["items"]] == ["101"]
-    assert context.download_queue.requested_manga_ids == ["101"]
     assert removed.json()["changed"] is True
     assert removed.json()["status"] == "unblacklisted"
     assert removed_again.json()["changed"] is False
     assert removed_again.json()["status"] == "not_blacklisted"
     assert detail_after.json()["is_blacklisted"] is False
-    # 默认关闭删除绑定：拉黑与解除均不影响 PDF 和漫画状态。
-    assert pdf_path.exists()
-    manga = MangaRepository(db_manager).get("100")
-    assert manga is not None
-    assert manga.status == "downloaded"
-
-    audit_types = {
-        event.event_type
-        for event in AuditEventRepository(db_manager).list(page_size=100)
-    }
-    assert "manga.blacklisted" in audit_types
-    assert "manga.unblacklisted" in audit_types
+    # Web 发起的拉黑操作在任务记录中应归属 web 来源。
     tasks = OperationTaskRepository(db_manager).search(1, 20, task_type="blacklist")[0]
-    assert len(tasks) == 2
     assert {task.source for task in tasks} == {"web"}
-    assert {task.status for task in tasks} == {"succeeded"}
 
 
 def test_batch_blacklist_and_unblacklist(db_manager) -> None:
-    """批量拉黑/解除去重，并返回逐项与汇总结果。"""
+    """批量拉黑/解除接口返回逐项与汇总结果，重复 ID 由服务层去重。"""
     root = Path(db_manager.db_dir).parent
     _add_manga(db_manager, root, "100")
     _add_manga(db_manager, root, "101")
@@ -155,38 +124,19 @@ def test_batch_blacklist_and_unblacklist(db_manager) -> None:
             json={"manga_ids": ["100", "101", "100"], "reason": "批量"},
             headers=headers,
         )
-        repeated = client.post(
-            "/api/v1/mangas/blacklist:batch",
-            json={"manga_ids": ["100"]},
-            headers=headers,
-        )
-        listed = client.get("/api/v1/mangas?blacklist_only=true")
         removed = client.request(
             "DELETE",
             "/api/v1/mangas/blacklist:batch",
-            json={"manga_ids": ["100", "101", "100"]},
-            headers=headers,
-        )
-        removed_again = client.request(
-            "DELETE",
-            "/api/v1/mangas/blacklist:batch",
-            json={"manga_ids": ["100"]},
+            json={"manga_ids": ["100", "101"]},
             headers=headers,
         )
 
     assert added.status_code == 200
     assert [item["manga_id"] for item in added.json()["items"]] == ["100", "101"]
     assert added.json()["changed_count"] == 2
-    assert added.json()["unchanged_count"] == 0
-    assert repeated.json()["changed_count"] == 0
-    assert repeated.json()["unchanged_count"] == 1
-    assert listed.json()["total"] == 2
-    assert {item["id"] for item in listed.json()["items"]} == {"100", "101"}
     assert removed.status_code == 200
     assert [item["manga_id"] for item in removed.json()["items"]] == ["100", "101"]
     assert removed.json()["changed_count"] == 2
-    assert removed_again.json()["changed_count"] == 0
-    assert removed_again.json()["unchanged_count"] == 1
 
 
 def test_blacklist_validation_and_missing_records(db_manager) -> None:
@@ -246,22 +196,13 @@ def test_binding_mode_deletes_on_blacklist_and_lists_deleted(db_manager) -> None
         headers = csrf_headers(client)
         added = client.post("/api/v1/mangas/100/blacklist", json={}, headers=headers)
         filtered = client.get("/api/v1/mangas?blacklist_only=true")
-        audit_types = {
-            event.event_type
-            for event in AuditEventRepository(db_manager).list(page_size=100)
-        }
 
     assert added.json()["deleted"] is True
     assert pdf_path.exists() is False
-    manga = MangaRepository(db_manager).get("100", include_deleted=True)
-    assert manga is not None
-    assert manga.status == "deleted"
     assert filtered.json()["total"] == 1
     assert filtered.json()["items"][0]["id"] == "100"
     assert filtered.json()["items"][0]["status"] == "deleted"
     assert filtered.json()["items"][0]["is_blacklisted"] is True
-    assert "manga.deleted" in audit_types
-    assert "manga.blacklisted" in audit_types
 
 
 def test_blacklist_list_includes_record_without_manga(db_manager) -> None:

@@ -9,64 +9,23 @@ import queue
 import threading
 import time
 
-from src.command.executor import CommandExecutor
 from src.database.repositories import (
     AuditEventRepository,
     OperationTaskRepository,
     TaskEventRepository,
 )
 from src.message.manager import MessageManager, SendTask
-from src.service import DownloadQueueService, MangaService, OperationTaskService
+from src.service import MangaService, OperationTaskService
+
+from tests.test_command.support import build_executor
 
 
-class _PermissionManager:
-    """测试用权限管理器"""
-
-    @staticmethod
-    def check_user_permission(*_args: Any) -> None:
-        return None
-
-
-class _DownloadManager:
-    """仅提供发送流程所需状态的下载管理器替身"""
-
-    def __init__(self) -> None:
-        self.downloading_mangas: Dict[str, bool] = {}
-
-    @staticmethod
-    def cancel_download(_manga_id: str) -> bool:
-        return False
-
-    @staticmethod
-    def cancel_all_downloads() -> int:
-        return 0
-
-
-def _build_executor(download_path: str, messages: List[str]) -> CommandExecutor:
-    """构造使用即时成功文件发送器的命令执行器"""
-
-    def message_sender(*args: Any) -> None:
-        messages.append(str(args[1]))
-
-    download_manager = _DownloadManager()
-    return CommandExecutor(
-        message_sender=message_sender,
-        file_sender=lambda *_args, **_kwargs: None,
-        download_manager=download_manager,
-        config={
-            "MANGA_DOWNLOAD_PATH": download_path,
-            "FILE_SEND_BATCH_SIZE": 2,
-            "FILE_SEND_BATCH_INTERVAL": 1,
-        },
-        self_id_getter=lambda: "bot",
-        permission_manager=_PermissionManager(),
-        download_service=DownloadQueueService(
-            download_manager,
-            task_service=SimpleNamespace(  # type: ignore[arg-type]
-                find_active_download=lambda _manga_id: None
-            ),
-        ),
-        manga_service=SimpleNamespace(delete=lambda *_args, **_kwargs: None),
+def _build_executor(download_path: str, messages: List[str]):
+    """构造使用批量大小 2 与即时成功文件发送器的命令执行器"""
+    return build_executor(
+        download_path,
+        messages,
+        extra_config={"FILE_SEND_BATCH_SIZE": 2, "FILE_SEND_BATCH_INTERVAL": 1},
     )
 
 
