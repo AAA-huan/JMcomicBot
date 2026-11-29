@@ -5,6 +5,7 @@ import { useDisplay } from 'vuetify'
 
 import { errorMessage } from '@/api/client'
 import { setFavorite } from '@/api/favorites'
+import { fileCoverUrl } from '@/api/files'
 import {
   addFolderMangas,
   createFolder,
@@ -41,6 +42,7 @@ import {
   MANGA_STATUS_COLORS,
   MANGA_STATUS_LABELS,
 } from '@/utils/labels'
+import { pickCoverFile } from '@/utils/manga'
 
 const { coverPreview } = useCoverPreview()
 const toast = useToast()
@@ -83,6 +85,9 @@ const pages = ref(0)
 const loading = ref(false)
 const error = ref('')
 const selected = ref<string[]>([])
+
+// 显示方式：网格时 URL 写入 view=grid，列表不写参数保持地址干净，刷新后保留
+const viewMode = ref<'list' | 'grid'>('list')
 
 const scopeOptions = [
   { value: 'keyword', title: '标题 / 作者' },
@@ -434,12 +439,17 @@ function readQuery(): boolean {
     10,
   )
   filters.pageSize = pageSizeOptions.includes(size) ? size : 20
-  return sortNeedsNormalize || statusNeedsNormalize
+  // 显示方式：仅接受 grid，其余值按列表处理，非法值在 URL 改写时剔除
+  const rawView = typeof query.view === 'string' ? query.view : ''
+  viewMode.value = rawView === 'grid' ? 'grid' : 'list'
+  const viewNeedsNormalize = rawView !== '' && rawView !== 'grid'
+  return sortNeedsNormalize || statusNeedsNormalize || viewNeedsNormalize
 }
 
-/** 当前查询参数的稳定字符串，用于判断模块级缓存是否可复用。 */
+/** 当前查询参数的稳定字符串，用于判断模块级缓存与最近加载是否可复用；view 只影响显示方式，不参与键。 */
 function queryKey(): string {
   return Object.entries(route.query)
+    .filter(([key]) => key !== 'view')
     .map(([key, value]) => `${key}=${String(value)}`)
     .sort()
     .join('&')
@@ -509,6 +519,17 @@ function switchCollection(
   })
 }
 
+/** 切换列表/网格显示方式：view 写入 URL，list 不写保持地址干净；同时回到第一页。 */
+function switchViewMode(mode: 'list' | 'grid'): void {
+  viewMode.value = mode
+  // 已在第一页时不改写 page 参数：仅 view 变化不触发列表重新加载，保留筛选与已勾选项
+  const patch: Record<string, string | number | undefined> = {
+    view: mode === 'grid' ? 'grid' : undefined,
+  }
+  if (filters.page !== 1) patch.page = 1
+  updateQuery(patch)
+}
+
 /** 行内「下载」按钮：整本导出接口（合并 PDF），保持点一下拿到整本的语义。 */
 function mangaExportHref(manga: Manga): string {
   return `/api/v1/mangas/${manga.id}/export?format=pdf`
@@ -535,6 +556,86 @@ function chapterBadge(
       ? `本地缺 ${manga.chapter_count - ready} 章，可同步更新`
       : '本地章节齐全',
   }
+}
+
+/** 网格卡片徽标。 */
+interface GridBadge {
+  key: string
+  label: string
+  color?: string
+  title?: string
+}
+
+/** 网格卡片徽标行：与列表行徽标语义一致（未下载/整本/缺章/已读/未读）。 */
+function gridBadges(manga: Manga): GridBadge[] {
+  const ready = manga.ready_chapter_count ?? 0
+  // 收藏未下载或本地无就绪章节：只有「未下载」一种状态
+  if (manga.status === 'favorited' || ready <= 0) {
+    return [{ key: 'undownloaded', label: '未下载' }]
+  }
+  const badges: GridBadge[] = []
+  const hasWhole = manga.files.some(
+    (file) => file.status === 'ready' && file.chapter_index === 0,
+  )
+  if (hasWhole) {
+    badges.push({ key: 'whole', label: '整本', color: 'primary', title: '本地为整本合并 PDF' })
+  } else if (ready < manga.chapter_count) {
+    badges.push({
+      key: 'missing',
+      label: `缺 ${manga.chapter_count - ready} 章`,
+      color: 'warning',
+      title: '本地缺少部分章节，可同步更新',
+    })
+  }
+  const read = manga.chapters_read ?? 0
+  if (read > 0) {
+    badges.push({ key: 'read', label: `已读 ${read}/${ready} 章`, color: 'success' })
+  } else if (!hasWhole) {
+    badges.push({ key: 'unread', label: '未读' })
+  }
+  return badges
+}
+
+/** 网格卡片 meta 行：已下载显示「作者 · N 章」，未下载显示「未下载 · 0/N 章」。 */
+function gridMeta(manga: Manga): string {
+  const ready = manga.ready_chapter_count ?? 0
+  if (manga.status === 'favorited' || ready <= 0) {
+    return `未下载 · 0/${manga.chapter_count} 章`
+  }
+  return manga.author
+    ? `${manga.author} · ${manga.chapter_count} 章`
+    : `${manga.chapter_count} 章`
+}
+
+/** 网格卡片数据：封面文件与徽标预计算，避免模板内对每张卡片重复求值。 */
+const gridItems = computed(() =>
+  mangas.value.map((manga) => {
+    const badges = gridBadges(manga)
+    return {
+      manga,
+      coverFile: pickCoverFile(manga.files),
+      badges,
+      missingChapters: badges.some((badge) => badge.key === 'missing'),
+    }
+  }),
+)
+
+// 封面加载失败（非图片型或损坏 PDF 返回 404）的文件 ID：改渲染占位块，不再重试
+const brokenCoverFileIds = ref<Set<number>>(new Set())
+
+/** 封面加载失败时记录其文件 ID。 */
+function markCoverBroken(manga: Manga): void {
+  const coverFile = pickCoverFile(manga.files)
+  if (coverFile) brokenCoverFileIds.value.add(coverFile.id)
+}
+
+/** 网格卡片点击进入详情，携带当前筛选参数，与列表行跳转一致。 */
+function openGridCard(manga: Manga): void {
+  void router.push({
+    name: 'manga-detail',
+    params: { mangaId: manga.id },
+    query: route.query,
+  })
 }
 
 // 全库批量检查更新：后台任务逐本对比，完成后弹报告对话框
@@ -857,18 +958,28 @@ async function confirmBatchDelete(): Promise<void> {
   }
 }
 
+// 最近一次实际触发列表加载的查询键（不含 view）：组件级状态，用于识别仅显示方式的变化
+const lastLoadedListKey = ref<string | null>(null)
+
 watch(
   () => route.query,
   () => {
     if (readQuery()) {
-      // 旧格式排序或互斥状态参数：先规范化 URL（不向后端透传非法值），下一轮再正常加载
+      // 旧格式排序、互斥状态或非法 view 参数：先规范化 URL（不向后端透传非法值），下一轮再正常加载
       updateQuery({
         sort: filters.sort,
         order: filters.order,
         status: filters.status || undefined,
+        view: viewMode.value === 'grid' ? 'grid' : undefined,
       })
       return
     }
+    const listKey = queryKey()
+    if (lastLoadedListKey.value !== null && listKey === lastLoadedListKey.value) {
+      // 仅显示方式（view）变化：列表数据与筛选不变，跳过重新加载以保留已勾选项
+      return
+    }
+    lastLoadedListKey.value = listKey
     if (!folderGridView.value && libraryListCache.key !== '' && libraryListCache.key === queryKey()) {
       // 缓存命中：先渲染旧数据消除等待感，再后台刷新保持一致
       mangas.value = libraryListCache.items
@@ -1064,6 +1175,15 @@ watch(
           >
             检查全部更新
           </v-btn>
+          <v-btn-toggle
+            :model-value="viewMode"
+            mandatory
+            aria-label="视图切换"
+            @update:model-value="switchViewMode($event as 'list' | 'grid')"
+          >
+            <v-btn value="list" icon="mdi-view-list" aria-label="列表视图" />
+            <v-btn value="grid" icon="mdi-view-grid" aria-label="网格视图" />
+          </v-btn-toggle>
           <v-btn icon="mdi-refresh" variant="text" aria-label="刷新" @click="load" />
         </div>
       </v-card-actions>
@@ -1168,6 +1288,60 @@ watch(
           ? '返回漫画列表勾选漫画后，使用「加入文件夹」放入分组。'
           : '调整筛选条件，或前往漫画下载页请求下载新漫画。'"
       />
+
+      <template v-else-if="viewMode === 'grid'">
+        <div class="library-grid">
+          <v-card
+            v-for="item in gridItems"
+            :key="item.manga.id"
+            class="library-grid-card"
+            @click="openGridCard(item.manga)"
+          >
+            <div class="library-grid-card__cover">
+              <img
+                v-if="item.coverFile && !brokenCoverFileIds.has(item.coverFile.id)"
+                :src="fileCoverUrl(item.coverFile.id)"
+                :alt="`${item.manga.title} 封面`"
+                loading="lazy"
+                decoding="async"
+                @error="markCoverBroken(item.manga)"
+              >
+              <div v-else class="library-grid-card__cover-placeholder">
+                <v-icon icon="mdi-book-outline" size="26" />
+                <span>尚无封面</span>
+              </div>
+              <div v-if="item.missingChapters" class="library-grid-card__corner">
+                <v-chip size="x-small" color="warning" variant="tonal">缺章</v-chip>
+              </div>
+              <v-checkbox-btn
+                v-model="selected"
+                :value="item.manga.id"
+                class="library-grid-card__check"
+                :aria-label="`选择 ${item.manga.title}`"
+                @click.stop
+              />
+            </div>
+            <div class="library-grid-card__info">
+              <div class="library-grid-card__title">{{ item.manga.title }}</div>
+              <div class="library-grid-card__meta text-medium-emphasis">
+                {{ gridMeta(item.manga) }}
+              </div>
+              <div class="library-grid-card__badges">
+                <v-chip
+                  v-for="badge in item.badges"
+                  :key="badge.key"
+                  size="x-small"
+                  variant="tonal"
+                  :color="badge.color"
+                  :title="badge.title"
+                >
+                  {{ badge.label }}
+                </v-chip>
+              </div>
+            </div>
+          </v-card>
+        </div>
+      </template>
 
       <template v-else-if="!mobile">
         <v-table>
@@ -1614,3 +1788,119 @@ watch(
     </v-dialog>
   </div>
 </template>
+
+<style scoped>
+/* 网格视图：桌面按宽度自适应多列，≤600px 固定 2 列（视觉基准 dev-docs/mockups/library-grid-mockup.html） */
+.library-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 14px 12px;
+  padding: 14px 12px 4px;
+}
+
+@media (max-width: 600px) {
+  .library-grid {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px 10px;
+    padding: 12px 10px 4px;
+  }
+}
+
+.library-grid-card {
+  overflow: hidden;
+  cursor: pointer;
+  transition: box-shadow 0.15s, transform 0.15s;
+}
+
+.library-grid-card:hover {
+  box-shadow: 0 4px 14px rgba(16, 24, 40, 0.16);
+  transform: translateY(-2px);
+}
+
+.library-grid-card__cover {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  background: #dfe3ea;
+}
+
+.library-grid-card__cover img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* 无 ready 文件或封面 404 时的斜纹占位块 */
+.library-grid-card__cover-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  background: repeating-linear-gradient(45deg, #eef0f4 0 10px, #e6e9ef 10px 20px);
+  color: #9aa3b2;
+  font-size: 12px;
+}
+
+.library-grid-card__corner {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}
+
+/* 桌面端勾选框默认隐藏，悬停卡片或键盘聚焦时显示；无 hover 设备（手机等）直接不显示（网格批量勾选切回列表模式） */
+.library-grid-card__check {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.85);
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.library-grid-card:hover .library-grid-card__check,
+.library-grid-card:focus-within .library-grid-card__check {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .library-grid-card__check {
+    display: none;
+  }
+}
+
+.library-grid-card__info {
+  padding: 8px 10px 10px;
+}
+
+.library-grid-card__title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  height: 2.7em;
+  font-size: 13.5px;
+  line-height: 1.35;
+}
+
+.library-grid-card__meta {
+  margin-top: 4px;
+  overflow: hidden;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.library-grid-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+</style>

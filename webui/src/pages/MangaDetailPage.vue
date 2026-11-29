@@ -44,6 +44,7 @@ import {
   MANGA_STATUS_COLORS,
   MANGA_STATUS_LABELS,
 } from '@/utils/labels'
+import { pickCoverFile } from '@/utils/manga'
 
 const { coverPreview } = useCoverPreview()
 const route = useRoute()
@@ -55,11 +56,7 @@ const mangaId = String(route.params.mangaId ?? '')
 
 const manga = ref<Manga | null>(null)
 // 章节序号最小的可阅读章节用于展示漫画第一页（整本记录优先正章节）。
-const coverFile = computed(() => manga.value?.files
-  .filter((file) => file.status === 'ready')
-  .slice()
-  .sort((left, right) =>
-    left.chapter_index - right.chapter_index || left.id - right.id)[0])
+const coverFile = computed(() => pickCoverFile(manga.value?.files ?? []))
 const loading = ref(false)
 const error = ref('')
 const actionLoading = ref(false)
