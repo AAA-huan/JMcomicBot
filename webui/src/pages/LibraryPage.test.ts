@@ -46,7 +46,7 @@ import { requestDownloads } from '@/api/tasks'
 import { ApiError } from '@/api/client'
 import LibraryPage from '@/pages/LibraryPage.vue'
 import { useToast } from '@/stores/toast'
-import type { Folder, Manga } from '@/types/api'
+import type { Folder, Manga, MangaFile } from '@/types/api'
 
 function folderFixture(id: number, name: string, mangaCount: number): Folder {
   return {
@@ -92,6 +92,20 @@ function mangaFixture(id: string, title: string): Manga {
         photo_id: null,
       },
     ],
+  }
+}
+
+/** 构造章节化布局的 ready 章节文件：chapter_index 从 1 开始。 */
+function chapterFileFixture(id: number, chapterIndex: number): MangaFile {
+  return {
+    id,
+    display_name: `第${chapterIndex}章.pdf`,
+    file_size_bytes: 1024,
+    page_count: 10,
+    status: 'ready',
+    chapter_index: chapterIndex,
+    chapter_title: null,
+    photo_id: null,
   }
 }
 
@@ -633,6 +647,224 @@ describe('LibraryPage', () => {
     await flushPromises()
     expect(addFolderMangas).toHaveBeenCalledWith(7, ['100'])
     expect(toastMessages()).toContain('已将 1 个漫画加入文件夹')
+    wrapper.unmount()
+  })
+
+  it('默认渲染列表视图且 URL 不携带 view 参数', async () => {
+    vi.mocked(listMangas).mockResolvedValue({
+      items: [mangaFixture('100', '测试漫画')],
+      page: 1,
+      page_size: 20,
+      total: 1,
+      pages: 1,
+    })
+
+    const { wrapper, router } = await mountPage()
+
+    expect(wrapper.find('.library-grid').exists()).toBe(false)
+    expect(wrapper.find('a[href*="/library/100"]').exists()).toBe(true)
+    expect(router.currentRoute.value.query.view).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('点击网格开关渲染网格卡片并把 view=grid 写入地址', async () => {
+    vi.mocked(listMangas).mockResolvedValue({
+      items: [mangaFixture('100', '测试漫画'), mangaFixture('200', '第二本')],
+      page: 1,
+      page_size: 20,
+      total: 2,
+      pages: 1,
+    })
+
+    const { wrapper, router } = await mountPage()
+
+    await wrapper.find('[aria-label="网格视图"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.library-grid').exists()).toBe(true)
+    expect(wrapper.findAll('.library-grid-card')).toHaveLength(2)
+    expect(wrapper.find('table').exists()).toBe(false)
+    // 地址更新比 flushPromises 晚一个宏任务（既有页签切换同样如此），用 waitFor 等待
+    await vi.waitFor(() => expect(router.currentRoute.value.query.view).toBe('grid'))
+    // 仅 view 变化不重新加载列表
+    expect(listMangas).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('刷新后从 view=grid 恢复网格视图', async () => {
+    vi.mocked(listMangas).mockResolvedValue({
+      items: [mangaFixture('100', '测试漫画')],
+      page: 1,
+      page_size: 20,
+      total: 1,
+      pages: 1,
+    })
+
+    const { wrapper, router } = await mountPage('/library?view=grid&tag=网格')
+
+    expect(wrapper.find('.library-grid').exists()).toBe(true)
+    expect(wrapper.findAll('.library-grid-card')).toHaveLength(1)
+    expect(router.currentRoute.value.query.view).toBe('grid')
+    wrapper.unmount()
+  })
+
+  it('网格卡片展示标题、meta 与徽标（缺章/整本/未下载）', async () => {
+    const missingManga: Manga = {
+      ...mangaFixture('100', '缺章漫画'),
+      chapter_count: 5,
+      ready_chapter_count: 3,
+      chapters_read: 1,
+      files: [
+        chapterFileFixture(101, 1),
+        chapterFileFixture(102, 2),
+        chapterFileFixture(103, 3),
+      ],
+    }
+    // mangaFixture 自带 chapter_index=0 的整本 ready 文件
+    const wholeManga: Manga = {
+      ...mangaFixture('200', '整本漫画'),
+      ready_chapter_count: 1,
+      chapters_read: 1,
+    }
+    const favoritedManga: Manga = {
+      ...mangaFixture('300', '收藏漫画'),
+      status: 'favorited',
+      chapter_count: 8,
+      page_count: 0,
+      files: [],
+      ready_chapter_count: 0,
+      chapters_read: 0,
+    }
+    vi.mocked(listMangas).mockResolvedValue({
+      items: [missingManga, wholeManga, favoritedManga],
+      page: 1,
+      page_size: 20,
+      total: 3,
+      pages: 1,
+    })
+
+    const { wrapper } = await mountPage('/library?view=grid&search=徽标')
+    const cards = wrapper.findAll('.library-grid-card')
+
+    expect(cards).toHaveLength(3)
+    // 缺章漫画：meta 显示作者与章数，徽标为缺章数与已读进度，封面右上角有缺章角标
+    expect(cards[0].text()).toContain('缺章漫画')
+    expect(cards[0].text()).toContain('作者 · 5 章')
+    expect(cards[0].text()).toContain('缺 2 章')
+    expect(cards[0].text()).toContain('已读 1/3 章')
+    expect(cards[0].text()).toContain('缺章')
+    expect(cards[0].find('img').exists()).toBe(true)
+    // 整本漫画：整本徽标 + 已读进度
+    expect(cards[1].text()).toContain('整本')
+    expect(cards[1].text()).toContain('已读 1/1 章')
+    expect(cards[1].text()).toContain('作者 · 3 章')
+    // 收藏未下载：未下载徽标与 meta，封面渲染占位块
+    expect(cards[2].text()).toContain('未下载 · 0/8 章')
+    expect(cards[2].text()).toContain('未下载')
+    expect(cards[2].find('img').exists()).toBe(false)
+    expect(cards[2].find('.library-grid-card__cover-placeholder').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('点击网格卡片携带当前筛选参数进入详情', async () => {
+    vi.mocked(listMangas).mockResolvedValue({
+      items: [mangaFixture('100', '测试漫画')],
+      page: 1,
+      page_size: 20,
+      total: 1,
+      pages: 1,
+    })
+
+    const { wrapper, router } = await mountPage('/library?view=grid&status=downloaded')
+
+    await wrapper.findAll('.library-grid-card')[0].trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('manga-detail'))
+
+    expect(router.currentRoute.value.params.mangaId).toBe('100')
+    expect(router.currentRoute.value.query).toMatchObject({
+      view: 'grid',
+      status: 'downloaded',
+    })
+    wrapper.unmount()
+  })
+
+  it('网格勾选框更新选中且不触发卡片跳转', async () => {
+    vi.mocked(listMangas).mockResolvedValue({
+      items: [mangaFixture('100', '测试漫画')],
+      page: 1,
+      page_size: 20,
+      total: 1,
+      pages: 1,
+    })
+
+    const { wrapper, router } = await mountPage('/library?view=grid&search=勾选')
+
+    await wrapper.find('[aria-label="选择 测试漫画"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 条')
+    expect(router.currentRoute.value.name).toBe('library')
+
+    // 点击勾选框本体不触发卡片导航
+    await wrapper.find('[aria-label="选择 测试漫画"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('library')
+    wrapper.unmount()
+  })
+
+  it('切换视图保留筛选与已勾选项', async () => {
+    vi.mocked(listMangas).mockResolvedValue({
+      items: [mangaFixture('100', '测试漫画'), mangaFixture('200', '第二本')],
+      page: 1,
+      page_size: 20,
+      total: 2,
+      pages: 1,
+    })
+
+    const { wrapper, router } = await mountPage('/library?sort=id&order=asc')
+    await wrapper.find('[aria-label="选择 测试漫画"]').setValue(true)
+    expect(wrapper.text()).toContain('已选 1 条')
+
+    await wrapper.find('[aria-label="网格视图"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.library-grid').exists()).toBe(true)
+    await vi.waitFor(() => expect(router.currentRoute.value.query.view).toBe('grid'))
+    expect(router.currentRoute.value.query.sort).toBe('id')
+    expect(wrapper.text()).toContain('已选 1 条')
+    expect(
+      (wrapper.find('[aria-label="选择 测试漫画"]').element as HTMLInputElement).checked,
+    ).toBe(true)
+    expect(listMangas).toHaveBeenCalledTimes(1)
+
+    await wrapper.find('[aria-label="列表视图"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.library-grid').exists()).toBe(false)
+    await vi.waitFor(() => expect(router.currentRoute.value.query.view).toBeUndefined())
+    expect(wrapper.text()).toContain('已选 1 条')
+    wrapper.unmount()
+  })
+
+  it('网格封面懒加载且加载失败后渲染占位块', async () => {
+    vi.mocked(listMangas).mockResolvedValue({
+      items: [mangaFixture('100', '测试漫画')],
+      page: 1,
+      page_size: 20,
+      total: 1,
+      pages: 1,
+    })
+
+    const { wrapper } = await mountPage('/library?view=grid&search=封面')
+    const img = wrapper.find('.library-grid-card__cover img')
+
+    expect(img.exists()).toBe(true)
+    expect(img.attributes('loading')).toBe('lazy')
+    expect(img.attributes('decoding')).toBe('async')
+    expect(img.attributes('src')).toBe('/api/v1/files/100/cover')
+
+    // 封面 404 后整块替换为占位，不再重试
+    await img.trigger('error')
+    await flushPromises()
+    expect(wrapper.find('.library-grid-card__cover img').exists()).toBe(false)
+    expect(wrapper.find('.library-grid-card__cover-placeholder').exists()).toBe(true)
     wrapper.unmount()
   })
 })
