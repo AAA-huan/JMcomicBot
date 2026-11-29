@@ -137,6 +137,40 @@ def test_failed_download_returns_persisted_result(
     ]
 
 
+def test_succeed_persists_chapter_metadata_to_events_and_audit(
+    operation_task_service, task_event_repo, audit_event_repo
+):
+    """下载完成元数据（章节数/同步模式）应完整落库任务事件与审计。
+
+    回归覆盖：章节化改造曾漏补任务事件白名单，succeed 携带 chapter_count
+    时事件写入抛错，任务已置 succeeded 导致事件与审计双双缺失。
+    """
+    context = OperationContext.qq("10001", "20001")
+    task = operation_task_service.create("download", context, manga_id="700")
+    operation_task_service.start(task.id, "downloading")
+
+    operation_task_service.succeed(
+        task.id,
+        metadata={"mode": "sync_missing", "chapter_count": 3, "page_count": 120},
+        context=context,
+    )
+
+    events = task_event_repo.list(task.id)
+    assert events[-1].event_type == "download.completed"
+    assert json.loads(events[-1].metadata_json) == {
+        "mode": "sync_missing",
+        "chapter_count": 3,
+        "page_count": 120,
+    }
+    audit_events = audit_event_repo.list()
+    assert any(
+        event.event_type == "download.completed"
+        and event.metadata_json is not None
+        and json.loads(event.metadata_json)["chapter_count"] == 3
+        for event in audit_events
+    )
+
+
 def test_requeue_resets_terminal_fields_and_increments_attempt_on_restart(
     operation_task_service, operation_task_repo
 ):

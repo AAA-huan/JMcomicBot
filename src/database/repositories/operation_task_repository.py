@@ -48,6 +48,7 @@ _TASK_STATUS_TRANSITIONS = {
     "interrupted": set(),
 }
 _TASK_EVENT_METADATA_KEYS = {
+    "chapter_count",
     "checked_count",
     "cleaned_count",
     "corrupted_count",
@@ -61,6 +62,7 @@ _TASK_EVENT_METADATA_KEYS = {
     "succeeded_count",
     "file_count",
     "missing_count",
+    "mode",
     "new_count",
     "page_count",
     "previous_status",
