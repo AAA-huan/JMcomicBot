@@ -76,6 +76,61 @@ def test_task_event_is_ordered_and_metadata_is_whitelisted(
         )
 
 
+def test_update_state_with_event_is_atomic(operation_task_repo, task_event_repo):
+    """状态转换与事件写入应原子提交：事件校验失败时状态不得被半途推进。"""
+    task = operation_task_repo.create("download", "qq")
+    operation_task_repo.update_state(task.id, "running", "downloading")
+
+    with pytest.raises(ValueError, match="未允许字段"):
+        operation_task_repo.update_state(
+            task.id,
+            "succeeded",
+            "completed",
+            100,
+            event_type="download.completed",
+            event_metadata={"chapter_count": 3, "traceback": "secret"},
+        )
+
+    stored = operation_task_repo.get(task.id)
+    assert stored.status == "running"
+    assert stored.progress is None
+    assert task_event_repo.list(task.id) == []
+    # 状态未被终态卡死，仍可正常转入 failed 收尾
+    operation_task_repo.update_state(
+        stored.id, "failed", "failed", error_code="download_failed"
+    )
+    assert operation_task_repo.get(task.id).status == "failed"
+
+
+def test_update_state_persists_event_in_same_commit(
+    operation_task_repo, task_event_repo
+):
+    """携带合法事件参数的状态转换应一次提交任务状态与任务事件。"""
+    task = operation_task_repo.create("download", "qq")
+    operation_task_repo.update_state(task.id, "running", "downloading")
+
+    operation_task_repo.update_state(
+        task.id,
+        "succeeded",
+        "completed",
+        100,
+        event_type="download.completed",
+        event_progress=100,
+        event_metadata={"chapter_count": 8, "page_count": 300},
+    )
+
+    events = task_event_repo.list(task.id)
+    assert [event.event_type for event in events] == ["download.completed"]
+    assert events[0].stage == "completed"
+    assert events[0].progress == 100
+    assert json.loads(events[0].metadata_json) == {
+        "chapter_count": 8,
+        "page_count": 300,
+    }
+    stored = operation_task_repo.get(task.id)
+    assert stored.status == "succeeded"
+
+
 def test_running_tasks_are_interrupted_on_recovery(db_manager, operation_task_repo):
     task = operation_task_repo.create("backup", "system")
     with db_manager.get_session() as session:

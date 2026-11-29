@@ -275,12 +275,25 @@ class OperationTaskRepository(BaseRepository):
         progress: Optional[int] = None,
         error_code: Optional[str] = None,
         error_message: Optional[str] = None,
+        event_type: Optional[str] = None,
+        event_progress: Optional[int] = None,
+        event_message: str = "",
+        event_metadata: Optional[Dict[str, Any]] = None,
     ) -> OperationTask:
-        """更新任务状态；任务不存在或字段非法时明确报错。"""
+        """更新任务状态；事件参数给定时在同一事务内追加任务事件。
+
+        状态转换与事件写入原子提交：事件元数据未通过白名单校验或状态机
+        拒绝转换时整体不落库，任务保持原状态，避免出现"状态已终态但
+        事件缺失、且无法再转入 failed 收尾"的裂缝。
+        """
         if status not in _TASK_STATUSES:
             raise ValueError(f"不支持的任务状态: {status}")
         if progress is not None and not 0 <= progress <= 100:
             raise ValueError("任务进度必须位于 0 到 100 之间")
+        # 事件元数据先于任何写库动作完成白名单校验，失败时不开启事务
+        event_metadata_json = serialize_metadata(
+            event_metadata, _TASK_EVENT_METADATA_KEYS
+        )
         now = utc_now()
         with self._get_session() as session:
             task = session.get(OperationTask, task_id)
@@ -301,6 +314,17 @@ class OperationTaskRepository(BaseRepository):
                 task.attempt_count += 1
             if status in {"succeeded", "failed", "cancelled", "interrupted"}:
                 task.finished_at = now
+            if event_type is not None:
+                session.add(
+                    TaskEvent(
+                        task_id=task_id,
+                        event_type=event_type,
+                        stage=stage,
+                        progress=event_progress,
+                        message=event_message,
+                        metadata_json=event_metadata_json,
+                    )
+                )
             session.commit()
             session.refresh(task)
             return task
@@ -310,6 +334,9 @@ class OperationTaskRepository(BaseRepository):
 
         返回实体供服务层逐条追加任务事件与审计；stage 保留中断发生时所在的
         阶段，便于追溯，finished_at 与 updated_at 更新为当前时间。
+
+        注意：本方法为批量操作，中断事件由服务层追加，与状态转换非原子；
+        事件元数据为固定白名单键（previous_status/reason），无校验失败风险。
         """
         now = utc_now()
         with self._get_session() as session:
@@ -327,12 +354,18 @@ class OperationTaskRepository(BaseRepository):
             session.commit()
             return tasks
 
-    def requeue(self, task_id: str) -> OperationTask:
+    def requeue(
+        self,
+        task_id: str,
+        event_type: Optional[str] = None,
+        event_metadata: Optional[Dict[str, Any]] = None,
+    ) -> OperationTask:
         """将终态下载任务（failed/interrupted）转回 queued 并重置执行字段。
 
         专用方法，不通过通用 update_state 放行任意状态转换；只接受
         failed/interrupted → queued，清空 finished_at/error_code/error_message/progress，
         stage 置为 queued。同漫画已有活动任务（queued/running）时拒绝，避免重复。
+        事件参数给定时在同一事务内追加重入队事件。
 
         Raises:
             ValueError: 任务不存在、状态不允许重入队、同漫画已有活动任务时
@@ -369,14 +402,28 @@ class OperationTaskRepository(BaseRepository):
             task.error_message = None
             task.finished_at = None
             task.updated_at = now
+            if event_type is not None:
+                session.add(
+                    TaskEvent(
+                        task_id=task_id,
+                        event_type=event_type,
+                        stage="queued",
+                        metadata_json=serialize_metadata(
+                            event_metadata, _TASK_EVENT_METADATA_KEYS
+                        ),
+                    )
+                )
             session.commit()
             session.refresh(task)
             return task
 
-    def cancel_recovery(self, task_id: str) -> OperationTask:
+    def cancel_recovery(
+        self, task_id: str, event_type: Optional[str] = None
+    ) -> OperationTask:
         """取消启动恢复阶段的遗留下载任务（queued/interrupted → cancelled）。
 
         该转换只供恢复询问拒绝时使用，不放开通用 update_state 的状态机。
+        事件参数给定时在同一事务内追加取消事件。
         """
         now = utc_now()
         with self._get_session() as session:
@@ -396,6 +443,18 @@ class OperationTaskRepository(BaseRepository):
             task.error_message = "用户取消了启动恢复"
             task.finished_at = now
             task.updated_at = now
+            if event_type is not None:
+                session.add(
+                    TaskEvent(
+                        task_id=task_id,
+                        event_type=event_type,
+                        stage="cancelled",
+                        metadata_json=serialize_metadata(
+                            {"reason": "recovery_cancelled"},
+                            _TASK_EVENT_METADATA_KEYS,
+                        ),
+                    )
+                )
             session.commit()
             session.refresh(task)
             return task

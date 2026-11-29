@@ -171,6 +171,32 @@ def test_succeed_persists_chapter_metadata_to_events_and_audit(
     )
 
 
+def test_event_metadata_failure_keeps_task_recoverable(
+    operation_task_service, operation_task_repo, task_event_repo
+):
+    """完成事件元数据校验失败时任务保持运行态，可由 fail 正常收尾。
+
+    回归覆盖：修复前 succeed 先置终态 succeeded、后写事件抛错，导致
+    fail 收尾再抛"不允许任务状态从 succeeded 转换为 failed"。
+    """
+    context = OperationContext.qq("10001")
+    task = operation_task_service.create("download", context, manga_id="701")
+    operation_task_service.start(task.id, "downloading")
+
+    with pytest.raises(ValueError, match="未允许字段"):
+        operation_task_service.succeed(task.id, metadata={"traceback": "secret"})
+
+    stored = operation_task_repo.get(task.id)
+    assert stored.status == "running"
+    assert [event.event_type for event in task_event_repo.list(task.id)] == [
+        "download.requested",
+        "download.started",
+    ]
+    # 修复前此处抛"succeeded 转换为 failed"；修复后正常收尾
+    operation_task_service.fail(task.id, "download_failed", "ValueError")
+    assert operation_task_repo.get(task.id).status == "failed"
+
+
 def test_requeue_resets_terminal_fields_and_increments_attempt_on_restart(
     operation_task_service, operation_task_repo
 ):

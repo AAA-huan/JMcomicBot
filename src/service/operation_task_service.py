@@ -159,10 +159,26 @@ class OperationTaskService:
         )
         return self._publish_task(self._to_result(task))
 
+    def _require_task(self, task_id: str) -> OperationTask:
+        """读取任务快照，不存在时明确报错。
+
+        供状态转换前获取任务类型以拼接事件名（事件与状态转换在同一事务
+        内原子提交，事件名必须在调用仓储前确定）。
+        """
+        task = self.task_repo.get(task_id)
+        if task is None:
+            raise ValueError(f"任务不存在: {task_id}")
+        return task
+
     def start(self, task_id: str, stage: str) -> TaskResult:
         """将排队任务切换为运行中。"""
-        task = self.task_repo.update_state(task_id, "running", stage)
-        self.event_repo.append(task_id, f"{task.task_type}.started", stage)
+        current = self._require_task(task_id)
+        task = self.task_repo.update_state(
+            task_id,
+            "running",
+            stage,
+            event_type=f"{current.task_type}.started",
+        )
         return self._publish_task(self._to_result(task))
 
     def progress(
@@ -172,14 +188,16 @@ class OperationTaskService:
         progress: Optional[int],
         metadata: Optional[Dict[str, Any]] = None,
     ) -> TaskResult:
-        """更新运行进度并追加事件。"""
-        task = self.task_repo.update_state(task_id, "running", stage, progress)
-        self.event_repo.append(
+        """更新运行进度并追加事件（原子提交）。"""
+        current = self._require_task(task_id)
+        task = self.task_repo.update_state(
             task_id,
-            f"{task.task_type}.progress",
+            "running",
             stage,
-            progress=progress,
-            metadata=metadata,
+            progress,
+            event_type=f"{current.task_type}.progress",
+            event_progress=progress,
+            event_metadata=metadata,
         )
         return self._publish_task(self._to_result(task))
 
@@ -196,13 +214,15 @@ class OperationTaskService:
         audit_event_type 用于同一任务类型下的语义区分（例如解除拉黑完成任务时
         写入 manga.unblacklisted），缺省仍按 task_type 的完成事件映射。
         """
-        task = self.task_repo.update_state(task_id, "succeeded", stage, 100)
-        self.event_repo.append(
+        current = self._require_task(task_id)
+        task = self.task_repo.update_state(
             task_id,
-            f"{task.task_type}.completed",
+            "succeeded",
             stage,
-            progress=100,
-            metadata=metadata,
+            100,
+            event_type=f"{current.task_type}.completed",
+            event_progress=100,
+            event_metadata=metadata,
         )
         self.audit_repo.record(
             event_type=audit_event_type
@@ -229,15 +249,15 @@ class OperationTaskService:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> TaskResult:
         """以脱敏错误摘要结束任务。"""
+        current = self._require_task(task_id)
         task = self.task_repo.update_state(
             task_id,
             "failed",
             "failed",
             error_code=error_code,
             error_message=error_message,
-        )
-        self.event_repo.append(
-            task_id, f"{task.task_type}.failed", "failed", metadata=metadata
+            event_type=f"{current.task_type}.failed",
+            event_metadata=metadata,
         )
         self.audit_repo.record(
             event_type=_audit_event_name(task.task_type, "failed"),
@@ -256,41 +276,38 @@ class OperationTaskService:
 
     def cancel(self, task_id: str) -> TaskResult:
         """取消尚未开始的任务。"""
-        task = self.task_repo.update_state(task_id, "cancelled", "cancelled")
-        self.event_repo.append(task_id, f"{task.task_type}.cancelled", "cancelled")
+        current = self._require_task(task_id)
+        task = self.task_repo.update_state(
+            task_id,
+            "cancelled",
+            "cancelled",
+            event_type=f"{current.task_type}.cancelled",
+        )
         return self._publish_task(self._to_result(task))
 
     def cancel_recovery(self, task_id: str) -> TaskResult:
         """取消启动恢复阶段的遗留下载任务，并记录任务事件。"""
-        task = self.task_repo.cancel_recovery(task_id)
-        self.event_repo.append(
-            task_id,
-            f"{task.task_type}.cancelled",
-            "cancelled",
-            metadata={"reason": "recovery_cancelled"},
+        current = self._require_task(task_id)
+        task = self.task_repo.cancel_recovery(
+            task_id, event_type=f"{current.task_type}.cancelled"
         )
         return self._publish_task(self._to_result(task))
 
     def requeue(self, task_id: str, reason: str = "") -> TaskResult:
         """将失败/中断的下载任务重新入队（复用原任务记录）。
 
-        仓储层校验状态转换与同漫画活动任务冲突；服务层追加 download.requeued
-        事件并发布 task.updated，事件元数据保留原状态与重试原因。审计由调用方
+        仓储层校验状态转换与同漫画活动任务冲突，状态转换与 download.requeued
+        事件在同一事务内提交，事件元数据保留原状态与重试原因。审计由调用方
         （DownloadQueueService.retry_tasks、启动恢复流程）记录。
         """
-        current = self.task_repo.get(task_id)
-        previous_status = current.status if current is not None else ""
-        task = self.task_repo.requeue(task_id)
-        metadata: Dict[str, Any] = {}
-        if previous_status:
-            metadata["previous_status"] = previous_status
+        current = self._require_task(task_id)
+        metadata: Dict[str, Any] = {"previous_status": current.status}
         if reason:
             metadata["reason"] = reason
-        self.event_repo.append(
+        task = self.task_repo.requeue(
             task_id,
-            f"{task.task_type}.requeued",
-            "queued",
-            metadata=metadata or None,
+            event_type=f"{current.task_type}.requeued",
+            event_metadata=metadata,
         )
         return self._publish_task(self._to_result(task))
 
