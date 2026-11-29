@@ -12,8 +12,8 @@ from tests.test_web.support import (
     create_test_client,
     csrf_headers,
     setup_and_login,
+    test_root,
 )
-from tests.test_web.test_manga_export_api import _test_root  # 复用根目录工具
 
 
 def _write_pdf(path: Path, pages: int) -> None:
@@ -54,7 +54,7 @@ def _make_chapter_manga(db_manager, root: Path) -> tuple[int, int]:
 
 def test_chapter_sequence_orders_ready_chapters(db_manager) -> None:
     """章节序列按章节序号升序返回，current_index 指向当前文件。"""
-    root = _test_root(db_manager)
+    root = test_root(db_manager)
     first_id, second_id = _make_chapter_manga(db_manager, root)
     context = build_web_context(db_manager, root)
     client = create_test_client(context.dependencies)
@@ -75,7 +75,7 @@ def test_chapter_sequence_orders_ready_chapters(db_manager) -> None:
 
 def test_chapter_sequence_whole_record_contains_self_only(db_manager) -> None:
     """整本记录的序列仅含自身，无上一章/下一章。"""
-    root = _test_root(db_manager)
+    root = test_root(db_manager)
     manga_repo = MangaRepository(db_manager, download_root=str(root))
     manga_repo.upsert("200", "整本漫画", "作者", chapter_count=1, page_count=2)
     _write_pdf(root / "200-整本漫画(1章).pdf", 2)
@@ -96,7 +96,7 @@ def test_chapter_sequence_whole_record_contains_self_only(db_manager) -> None:
 
 def test_chapter_sequence_unknown_file_returns_404(db_manager) -> None:
     """文件记录不存在时返回 404。"""
-    root = _test_root(db_manager)
+    root = test_root(db_manager)
     context = build_web_context(db_manager, root)
     client = create_test_client(context.dependencies)
     with client:
@@ -109,7 +109,7 @@ def test_chapter_sequence_unknown_file_returns_404(db_manager) -> None:
 
 def test_reset_progress_deletes_record_and_writes_audit(db_manager) -> None:
     """标记未读应删除进度记录并写审计；文件不存在返回 404。"""
-    root = _test_root(db_manager)
+    root = test_root(db_manager)
     first_id, _second_id = _make_chapter_manga(db_manager, root)
     context = build_web_context(db_manager, root)
     client = create_test_client(context.dependencies)
@@ -142,7 +142,7 @@ def test_reset_progress_deletes_record_and_writes_audit(db_manager) -> None:
 
 def test_mark_read_writes_last_page(db_manager) -> None:
     """复用进度上报接口标记已读：进度写入最后一页。"""
-    root = _test_root(db_manager)
+    root = test_root(db_manager)
     _first_id, second_id = _make_chapter_manga(db_manager, root)
     context = build_web_context(db_manager, root)
     client = create_test_client(context.dependencies)

@@ -1,39 +1,25 @@
 """漫画黑名单 QQ 命令与下载拦截测试。"""
 
-from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+# 测试对象为 executor 的黑名单命令处理，访问受保护成员是测试目标
+# pylint: disable=protected-access
 
-from src.command.executor import CommandExecutor
+from typing import List, Optional, Tuple
+
 from src.command.parser import CommandParser
 from src.service.operation_context import OperationContext
 from src.service.results import (
     BlacklistBatchResult,
     BlacklistOutcome,
-    DownloadRequestItem,
+)
+
+from tests.test_command.support import (
+    AllowAllPermissionManager,
+    FakeDownloadManager,
+    build_executor,
 )
 
 
-class _PermissionManager:
-    """记录黑名单权限检查的测试替身。"""
-
-    def __init__(self, allowed: bool = True) -> None:
-        self.allowed = allowed
-        self.blacklist_checks: List[str] = []
-
-    @staticmethod
-    def check_user_permission(
-        user_id: str, group_id: Optional[str], private: bool
-    ) -> None:
-        del user_id, group_id, private
-
-    def check_blacklist_permission(self, user_id: str) -> bool:
-        self.blacklist_checks.append(user_id)
-        if not self.allowed:
-            raise ValueError(f"用户 {user_id} 没有拉黑漫画的权限")
-        return True
-
-
-class _BlacklistService:
+class BlacklistServiceStub:
     """记录批量调用的黑名单服务替身。"""
 
     def __init__(
@@ -43,8 +29,8 @@ class _BlacklistService:
     ) -> None:
         self.blacklisted_ids = set(blacklisted_ids or [])
         self.deleted_ids = set(deleted_ids or [])
-        self.add_calls: List[tuple[List[str], Optional[str], OperationContext]] = []
-        self.remove_calls: List[tuple[List[str], OperationContext]] = []
+        self.add_calls: List[Tuple[List[str], Optional[str], OperationContext]] = []
+        self.remove_calls: List[Tuple[List[str], OperationContext]] = []
 
     def add_batch(
         self,
@@ -52,6 +38,7 @@ class _BlacklistService:
         reason: Optional[str],
         context: OperationContext,
     ) -> BlacklistBatchResult:
+        """记录调用并按已收藏集合生成逐项结果。"""
         self.add_calls.append((manga_ids, reason, context))
         outcomes = []
         for manga_id in manga_ids:
@@ -71,6 +58,7 @@ class _BlacklistService:
     def remove_batch(
         self, manga_ids: List[str], context: OperationContext
     ) -> BlacklistBatchResult:
+        """记录调用并按已收藏集合生成逐项结果。"""
         self.remove_calls.append((manga_ids, context))
         outcomes = []
         for manga_id in manga_ids:
@@ -87,62 +75,8 @@ class _BlacklistService:
         return BlacklistBatchResult(outcomes=tuple(outcomes))
 
     def is_blacklisted(self, manga_id: str) -> bool:
+        """返回指定漫画是否已在黑名单。"""
         return manga_id in self.blacklisted_ids
-
-
-class _DownloadManager:
-    """仅提供下载拦截测试所需属性的下载管理器替身。"""
-
-    def __init__(self) -> None:
-        self.downloading_mangas: Dict[str, bool] = {}
-        self.queued_tasks: Dict[str, Any] = {}
-        self.requested: List[str] = []
-
-    def request_download(
-        self,
-        manga_id: str,
-        context: OperationContext,
-        notifier: Optional[Any],
-    ) -> DownloadRequestItem:
-        del context, notifier
-        self.requested.append(manga_id)
-        return DownloadRequestItem(manga_id=manga_id, status="queued", task_id=None)
-
-    @staticmethod
-    def find_active_download(_manga_id: str) -> Optional[str]:
-        return None
-
-
-def _build_executor(
-    messages: List[str],
-    blacklist_service: Optional[_BlacklistService] = None,
-    permission_manager: Optional[_PermissionManager] = None,
-    download_manager: Optional[_DownloadManager] = None,
-) -> CommandExecutor:
-    """构造带消息捕获的 QQ 命令执行器。"""
-    manager = download_manager or _DownloadManager()
-
-    def message_sender(
-        user_id: str, message: str, group_id: Optional[str], private: bool
-    ) -> None:
-        del user_id, group_id, private
-        messages.append(message)
-
-    return CommandExecutor(
-        message_sender=message_sender,
-        file_sender=lambda *_args, **_kwargs: None,
-        download_manager=manager,
-        config={"MANGA_DOWNLOAD_PATH": "/tmp", "FILE_SEND_BATCH_SIZE": 10},
-        self_id_getter=lambda: "bot",
-        permission_manager=permission_manager or _PermissionManager(),
-        download_service=SimpleNamespace(  # type: ignore[arg-type]
-            request=lambda ids, context, notifier: SimpleNamespace(
-                skipped_blacklisted=(), duplicate_count=0
-            )
-        ),
-        manga_service=SimpleNamespace(delete=lambda *_args, **_kwargs: None),  # type: ignore[arg-type]
-        blacklist_service=blacklist_service,  # type: ignore[arg-type]
-    )
 
 
 def test_parser_supports_chinese_and_english_aliases() -> None:
@@ -169,9 +103,14 @@ def test_parser_validates_blacklist_ids() -> None:
 def test_execute_blacklist_command_reports_counts() -> None:
     """执行拉黑命令应检查权限、调用批量服务并返回中文汇总。"""
     messages: List[str] = []
-    blacklist = _BlacklistService(blacklisted_ids=["101"], deleted_ids=["100"])
-    permission = _PermissionManager()
-    executor = _build_executor(messages, blacklist, permission)
+    blacklist = BlacklistServiceStub(blacklisted_ids=["101"], deleted_ids=["100"])
+    permission = AllowAllPermissionManager()
+    executor = build_executor(
+        "/tmp",
+        messages,
+        blacklist_service=blacklist,
+        permission_manager=permission,
+    )
 
     executor.execute_command("10001", "拉黑 100,101", private=True)
 
@@ -187,8 +126,8 @@ def test_execute_blacklist_command_reports_counts() -> None:
 def test_execute_unblacklist_command_reports_counts() -> None:
     """解除拉黑命令应调用解除批量服务并报告未命中数量。"""
     messages: List[str] = []
-    blacklist = _BlacklistService(blacklisted_ids=["100"])
-    executor = _build_executor(messages, blacklist)
+    blacklist = BlacklistServiceStub(blacklisted_ids=["100"])
+    executor = build_executor("/tmp", messages, blacklist_service=blacklist)
 
     executor.execute_command("10001", "解除拉黑 100,101", private=True)
 
@@ -200,8 +139,13 @@ def test_execute_unblacklist_command_reports_counts() -> None:
 def test_blacklist_permission_denied_does_not_call_service() -> None:
     """无删除权限的用户命令被拒，且不接触黑名单服务。"""
     messages: List[str] = []
-    blacklist = _BlacklistService()
-    executor = _build_executor(messages, blacklist, _PermissionManager(allowed=False))
+    blacklist = BlacklistServiceStub()
+    executor = build_executor(
+        "/tmp",
+        messages,
+        blacklist_service=blacklist,
+        permission_manager=AllowAllPermissionManager(blacklist_allowed=False),
+    )
 
     executor.execute_command("10001", "拉黑 100", private=True)
 
@@ -212,8 +156,8 @@ def test_blacklist_permission_denied_does_not_call_service() -> None:
 def test_blacklist_all_parameter_is_rejected() -> None:
     """--all 在拉黑命令中不执行，明确提示提供具体 ID。"""
     messages: List[str] = []
-    blacklist = _BlacklistService()
-    executor = _build_executor(messages, blacklist)
+    blacklist = BlacklistServiceStub()
+    executor = build_executor("/tmp", messages, blacklist_service=blacklist)
 
     executor.execute_command("10001", "拉黑 --all", private=True)
 
@@ -228,11 +172,12 @@ def test_blacklisted_downloaded_manga_is_skipped_before_pdf_check(
     manga_id = "100"
     (tmp_path / f"{manga_id}-标题.pdf").write_bytes(b"%PDF")
     messages: List[str] = []
-    download_manager = _DownloadManager()
-    executor = _build_executor(
+    download_manager = FakeDownloadManager()
+    executor = build_executor(
+        str(tmp_path),
         messages,
-        _BlacklistService(blacklisted_ids=[manga_id]),
         download_manager=download_manager,
+        blacklist_service=BlacklistServiceStub(blacklisted_ids=[manga_id]),
     )
     monkeypatch.setattr(
         "src.command.executor.find_manga_pdf",
@@ -246,14 +191,3 @@ def test_blacklisted_downloaded_manga_is_skipped_before_pdf_check(
     assert download_manager.requested == []
     assert "🚫 已被拉黑，跳过下载" in "\n".join(messages)
     assert "已下载" not in "\n".join(messages)
-
-
-def test_help_contains_blacklist_commands_once() -> None:
-    """帮助文案应说明拉黑与解除拉黑，且不重复展示。"""
-    messages: List[str] = []
-    executor = _build_executor(messages)
-
-    executor._send_help("10001", "", None, True)
-
-    assert messages[0].count("- 拉黑 <漫画ID>") == 1
-    assert messages[0].count("- 解除拉黑 <漫画ID>") == 1

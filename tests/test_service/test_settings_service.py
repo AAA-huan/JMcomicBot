@@ -137,6 +137,8 @@ def test_update_rejects_invalid_values_and_readonly_keys(db_manager) -> None:
 
     with pytest.raises(ValueError, match="不能小于"):
         service.update("FILE_SEND_INTERVAL", 0.01)
+    with pytest.raises(ValueError, match="不能大于"):
+        service.update("FILE_SEND_INTERVAL", 999)
     with pytest.raises(ValueError, match="需要数字"):
         service.update("FILE_SEND_INTERVAL", True)
     with pytest.raises(ValueError, match="需要整数"):

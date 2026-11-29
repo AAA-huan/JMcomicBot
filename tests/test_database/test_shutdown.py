@@ -189,3 +189,17 @@ def test_run_cleanup_once_cleans_sessions_and_swallows_errors() -> None:
 
     bot.cleanup_service = SimpleNamespace(cleanup=fail_cleanup)
     bot._run_cleanup_once()
+
+
+def test_bot_startup_handles_missing_cleanup_directory(tmp_path, monkeypatch) -> None:
+    """启动清理遇到目录意外缺失时应记录并继续，而不是中断初始化"""
+    bot = object.__new__(MangaBot)
+    bot.config_manager = SimpleNamespace(
+        config_dict={"MANGA_DOWNLOAD_PATH": str(tmp_path / "missing")}
+    )
+    monkeypatch.setattr(
+        "src.bot.cleanup_failed_downloads",
+        lambda path: (_ for _ in ()).throw(FileNotFoundError(path)),
+    )
+
+    bot._cleanup_download_directory()

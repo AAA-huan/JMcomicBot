@@ -1,14 +1,29 @@
-"""src.download.manager 中下载相关纯函数的测试"""
+"""src.download.manager 中下载相关纯函数与活动任务判定的测试"""
 
 from typing import Any, Dict, Optional
 
 from src.download.manager import (
+    DownloadManager,
     build_chapter_pdf_plugin_config,
     build_pdf_filename,
     build_progress_plugin_config,
     collect_chapter_pdfs,
     inject_chapter_pdf_plugin,
 )
+
+
+class TestIsDownloadActive:
+    """is_download_active 活动任务判定测试"""
+
+    def test_reports_queued_and_downloading(self) -> None:
+        """is_download_active 应识别排队中和下载中的漫画。"""
+        manager = object.__new__(DownloadManager)
+        manager.queued_tasks = {"111": ("10001", None, True)}
+        manager.downloading_mangas = {"222": True}
+
+        assert manager.is_download_active("111") is True
+        assert manager.is_download_active("222") is True
+        assert manager.is_download_active("333") is False
 
 
 class TestBuildPdfFilename:
