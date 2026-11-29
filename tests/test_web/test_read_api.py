@@ -1,4 +1,9 @@
-"""认证、系统状态、漫画和任务只读 API 集成测试。"""
+"""认证、系统状态、漫画和任务只读 API 测试。
+
+查询/筛选/排序的业务规则由 tests/test_service/test_query_service.py
+与 tests/test_database/test_manga_sort.py 覆盖，这里只保留 HTTP 语义
+与路由接线（含仓储层未覆盖的 title/author 排序字段）。
+"""
 
 from datetime import timedelta
 from starlette.testclient import TestClient
@@ -174,14 +179,10 @@ def test_task_read_api_supports_filters_and_details(db_manager) -> None:
             "/api/v1/tasks",
             params={"task_type": "download", "status": "queued", "manga_id": "100"},
         )
-        detail = client.get(f"/api/v1/tasks/{wanted.id}")
         invalid = client.get("/api/v1/tasks", params={"status": "unknown"})
 
     assert response.status_code == 200
     assert response.json()["total"] == 1
-    assert response.json()["items"][0]["summary"] == "下载漫画 100"
-    assert detail.status_code == 200
-    assert detail.json()["id"] == wanted.id
     assert invalid.status_code == 400
 
 
@@ -203,7 +204,6 @@ def test_task_read_api_supports_send_type_filter(db_manager) -> None:
 
     assert filtered.status_code == 200
     assert [item["id"] for item in filtered.json()["items"]] == [sent.id]
-    assert filtered.json()["items"][0]["summary"] == "发送 100-测试.pdf 至 私聊 10001"
     assert detail.status_code == 200
     assert detail.json()["task_type"] == "send"
 
@@ -290,16 +290,6 @@ def test_history_uses_read_time_and_pagination(db_manager) -> None:
             },
         )
         assert [item["id"] for item in second.json()["items"]] == ["200"]
-        searched = client.get(
-            "/api/v1/mangas",
-            params={
-                "history_only": True,
-                "sort": "read_at",
-                "order": "desc",
-                "search": "200",
-            },
-        )
-        assert searched.json()["total"] == 1
 
 
 def test_manga_filter_by_folder_and_detail_folder_ids(db_manager) -> None:
@@ -322,12 +312,8 @@ def test_manga_filter_by_folder_and_detail_folder_ids(db_manager) -> None:
         filtered = client.get("/api/v1/mangas", params={"folder_id": folder_id})
         detail = client.get("/api/v1/mangas/100")
         other_detail = client.get("/api/v1/mangas/200")
-        listed = client.get("/api/v1/folders")
 
     assert added.status_code == 200
-    assert added.json()["added"] == ["100"]
-    assert added.json()["unchanged_count"] == 0
     assert [item["id"] for item in filtered.json()["items"]] == ["100"]
     assert detail.json()["folder_ids"] == [folder_id]
     assert other_detail.json()["folder_ids"] == []
-    assert listed.json()[0]["manga_count"] == 1

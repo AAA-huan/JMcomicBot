@@ -1,4 +1,8 @@
-"""阅读进度 API：读写、默认视图、页码校验与页数补齐测试。"""
+"""阅读进度 API：只覆盖 HTTP 语义与路由接线。
+
+默认视图、percent 计算、页码校验、页数同步与重置审计由
+tests/test_service/test_reading_progress_service.py 覆盖。
+"""
 
 from pathlib import Path
 
@@ -150,96 +154,6 @@ def test_progress_validation_errors(db_manager) -> None:
         assert response.status_code == 400
         assert response.json()["code"] == "INVALID_PROGRESS"
         assert response.json()["message"]
-
-
-def test_progress_fills_zero_page_count(db_manager) -> None:
-    """文件页数为 0 时应由 PDF.js 上报值补齐。"""
-    client, root = _make_client(db_manager)
-    file_id = _add_manga_with_pdf(db_manager, root, page_count=0)
-
-    with client:
-        setup_and_login(client)
-        response = client.put(
-            f"/api/v1/files/{file_id}/progress",
-            json={"page_number": 5, "page_count": 12},
-            headers=csrf_headers(client),
-        )
-
-    assert response.status_code == 200
-    manga_repo = MangaRepository(db_manager, download_root=str(root))
-    stored = manga_repo.get_file(file_id)
-    assert stored is not None
-    assert stored.page_count == 12
-
-
-def test_progress_corrects_existing_page_count(db_manager) -> None:
-    """阅读器解析的实际页数应纠正文件和漫画的旧页数。"""
-    client, root = _make_client(db_manager)
-    file_id = _add_manga_with_pdf(db_manager, root, page_count=10)
-
-    with client:
-        setup_and_login(client)
-        client.put(
-            f"/api/v1/files/{file_id}/progress",
-            json={"page_number": 5, "page_count": 12},
-            headers=csrf_headers(client),
-        )
-
-    manga_repo = MangaRepository(db_manager, download_root=str(root))
-    stored = manga_repo.get_file(file_id)
-    assert stored is not None
-    assert stored.page_count == 12
-    assert manga_repo.get("100").page_count == 12
-
-
-def test_progress_update_is_idempotent(db_manager) -> None:
-    """重复提交相同页码应成功且刷新更新时间，不产生重复记录。"""
-    client, root = _make_client(db_manager)
-    file_id = _add_manga_with_pdf(db_manager, root, page_count=10)
-
-    with client:
-        setup_and_login(client)
-        headers = csrf_headers(client)
-        first = client.put(
-            f"/api/v1/files/{file_id}/progress",
-            json={"page_number": 4, "page_count": 10},
-            headers=headers,
-        )
-        second = client.put(
-            f"/api/v1/files/{file_id}/progress",
-            json={"page_number": 4, "page_count": 10},
-            headers=headers,
-        )
-
-    assert first.status_code == 200
-    assert second.status_code == 200
-    assert second.json()["page_number"] == 4
-    assert second.json()["percent"] == 0.4
-    # updated_at 为 ISO 8601 字符串，允许持平或前进
-    assert second.json()["updated_at"] >= first.json()["updated_at"]
-
-
-def test_progress_percent_boundaries(db_manager) -> None:
-    """首尾页 percent 应为 1/N 与 1.0。"""
-    client, root = _make_client(db_manager)
-    file_id = _add_manga_with_pdf(db_manager, root, page_count=8)
-
-    with client:
-        setup_and_login(client)
-        headers = csrf_headers(client)
-        first_page = client.put(
-            f"/api/v1/files/{file_id}/progress",
-            json={"page_number": 1, "page_count": 8},
-            headers=headers,
-        )
-        last_page = client.put(
-            f"/api/v1/files/{file_id}/progress",
-            json={"page_number": 8, "page_count": 8},
-            headers=headers,
-        )
-
-    assert first_page.json()["percent"] == 0.125
-    assert last_page.json()["percent"] == 1.0
 
 
 def test_page_count_sync_without_creating_progress(db_manager) -> None:
