@@ -5,9 +5,6 @@ from datetime import datetime
 import pytest
 
 from src.database.repositories import MangaBlacklistRepository, MangaRepository
-from src.database.repositories.manga_blacklist_repository import (
-    MangaBlacklistRepository as DirectMangaBlacklistRepository,
-)
 
 
 def _repo(db_manager) -> MangaBlacklistRepository:
@@ -97,11 +94,6 @@ def test_count(db_manager) -> None:
     repo.add("100", None, None, "system", None)
     repo.add("101", None, None, "system", None)
     assert repo.count() == 2
-
-
-def test_repository_export_is_same_class() -> None:
-    """仓储包导出应与模块公开类保持一致。"""
-    assert MangaBlacklistRepository is DirectMangaBlacklistRepository
 
 
 def test_source_check_constraint_rejects_unknown_value(db_manager) -> None:

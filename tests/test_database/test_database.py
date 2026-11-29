@@ -253,35 +253,37 @@ class TestDatabaseManager:
             actual = {index["name"] for index in inspector.get_indexes(table_name)}
             assert index_names <= actual
 
-    def test_stage_one_schema_has_no_legacy_columns(
+    def test_task_and_audit_constraints_exist(
         self, db_manager: DatabaseManager
     ) -> None:
-        """漫画、文件和标签表应只保留正式 schema 字段。"""
+        """任务和审计表应具备状态约束、审计索引及必填摘要。"""
         inspector = inspect(db_manager.engine)
-        manga_columns = {
-            column["name"]: column for column in inspector.get_columns("manga")
+        task_checks = {
+            item["name"] for item in inspector.get_check_constraints("operation_task")
         }
-        file_columns = {
-            column["name"]: column for column in inspector.get_columns("manga_file")
+        event_checks = {
+            item["name"] for item in inspector.get_check_constraints("task_event")
         }
-        relation_columns = {
-            column["name"]: column for column in inspector.get_columns("manga_tag")
+        audit_checks = {
+            item["name"] for item in inspector.get_check_constraints("audit_event")
+        }
+        audit_indexes = {item["name"] for item in inspector.get_indexes("audit_event")}
+        task_columns = {
+            item["name"]: item for item in inspector.get_columns("operation_task")
         }
 
-        assert "tags" not in manga_columns
-        assert {"file_path", "file_size_mb"}.isdisjoint(file_columns)
-        assert {"tag", "pdf_name"}.isdisjoint(relation_columns)
-        for name in (
-            "relative_path",
-            "display_name",
-            "file_type",
-            "mime_type",
-            "file_size_bytes",
-            "page_count",
-            "status",
-            "updated_at",
-        ):
-            assert file_columns[name]["nullable"] is False
+        assert {
+            "ck_operation_task_type",
+            "ck_operation_task_source",
+            "ck_operation_task_status",
+            "ck_operation_task_progress",
+            "ck_operation_task_attempt_count",
+        } <= task_checks
+        assert "ck_task_event_progress" in event_checks
+        assert "ck_audit_event_source" in audit_checks
+        assert "ix_audit_event_actor_created" in audit_indexes
+        assert inspect(db_manager.engine).get_foreign_keys("operation_task") == []
+        assert task_columns["summary"]["nullable"] is False
 
     def test_stage_one_relations_and_uniqueness(
         self, db_manager: DatabaseManager
